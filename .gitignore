@@ -1,0 +1,24 @@
+# 数据库（真实台账数据不入库）
+vpc_ipam.db
+vpc_ipam.db-journal
+vpc_ipam.db-wal
+vpc_ipam.db-shm
+*.db
+*.db-journal
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# 编辑器 / 系统
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# 日志
+*.log
