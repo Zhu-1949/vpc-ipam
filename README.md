@@ -15,7 +15,7 @@
 [![Storage](https://img.shields.io/badge/storage-SQLite%20single--file-003B57?logo=sqlite&logoColor=white)](./app.py)
 [![Checks](https://img.shields.io/badge/health_checks-35-orange)](#体检项这是这个系统真正的价值)
 
-[快速开始](#快速开始) · [它解决什么问题](#它解决什么问题) · [截图](#截图) · [体检项](#体检项这是这个系统真正的价值) · [HTTP 接口](#http-接口) · [和 NetBox 有什么不同](#和-netbox-有什么不同)
+[下载即用](#下载即用) · [它解决什么问题](#它解决什么问题) · [截图](#截图) · [体检项](#体检项这是这个系统真正的价值) · [HTTP 接口](#http-接口) · [和 NetBox 有什么不同](#和-netbox-有什么不同)
 
 </div>
 
@@ -50,10 +50,47 @@ vpc-ipam 就是这三件事的最小实现：**地址空间 + 互联关系 + 静
 
 ---
 
-## 快速开始
+## 下载即用
+
+不想装 Python？直接下打包好的版本，双击就能用。
+
+| 你的电脑 | 下载 |
+|---|---|
+| Windows 10 / 11 | [vpc-ipam-windows-x64.exe](https://github.com/Zhu-1949/vpc-ipam/releases/latest) |
+| Mac（Apple 芯片 M1/M2/M3/M4） | [vpc-ipam-macos-arm64.zip](https://github.com/Zhu-1949/vpc-ipam/releases/latest) |
+| Mac（Intel 芯片） | [vpc-ipam-macos-x64.zip](https://github.com/Zhu-1949/vpc-ipam/releases/latest) |
+
+> 不确定 Mac 是哪种芯片？左上角苹果菜单 → 关于本机，看「芯片」那一行。
+
+**三步开始用**
+
+1. 下载对应文件（Mac 解压得到 `vpc-ipam.app`）
+2. 双击。两个系统都会拦一次，因为没买代码签名证书：
+   - Windows：「更多信息」→「仍要运行」
+   - macOS：**右键点图标 → 打开 → 再点「打开」**（直接双击会被拦）
+3. 浏览器自动打开台账页面，开始录入
+
+macOS 如果右键打开仍被拦，终端执行一次即可：
 
 ```bash
-git clone <this-repo> vpc-ipam
+xattr -dr com.apple.quarantine /Applications/vpc-ipam.app
+```
+
+数据存在用户目录，升级版本覆盖程序不会丢：
+
+| 系统 | 数据库位置 |
+|---|---|
+| Windows | `%APPDATA%\vpc-ipam\vpc_ipam.db` |
+| macOS | `~/Library/Application Support/vpc-ipam/vpc_ipam.db` |
+
+想换位置就设环境变量 `VPC_IPAM_HOME`。**备份就是复制这一个文件。**
+
+---
+
+## 从源码运行
+
+```bash
+git clone https://github.com/Zhu-1949/vpc-ipam.git
 cd vpc-ipam
 python3 app.py --port 8848
 ```
@@ -68,11 +105,12 @@ python3 app.py --port 8848 --reset
 
 | 参数 | 说明 |
 |---|---|
-| `--port 8848` | 监听端口，默认 8848 |
+| `--port 8848` | 监听端口，默认 8848；被占用会自动往后顺延 |
 | `--host 127.0.0.1` | 监听地址。要让同事访问就改成 `0.0.0.0` |
 | `--reset` | 清库重灌演示数据 |
+| `--no-browser` | 不自动开浏览器（默认只有打包版会自动开） |
 
-数据库是当前目录下的 `vpc_ipam.db`（SQLite）。**备份就是复制这个文件**：
+源码模式下数据库是当前目录下的 `vpc_ipam.db`（SQLite）。想换路径：
 
 ```bash
 VPC_IPAM_DB=/data/vpc-ipam.db python3 app.py
@@ -470,18 +508,36 @@ meta(k, v)
 
 ```
 vpc-ipam/
-├── app.py                    # 后端，约 1779 行，纯标准库
+├── app.py                          # 后端，约 1860 行，纯标准库
 ├── web/
-│   └── index.html            # 前端，单文件 SPA（约 1871 行），无构建步骤
+│   └── index.html                  # 前端，单文件 SPA（约 1870 行），无构建步骤
+├── vpc-ipam.spec                   # PyInstaller 打包配置（mac 出 .app / win 出 .exe）
+├── build/
+│   └── icon/                       # 应用图标（.icns / .ico 由 icon-1024.png 生成）
+├── .github/
+│   └── workflows/
+│       └── build.yml               # 打 tag 自动构建三平台并发布 Release
 ├── docs/
 │   ├── logo.svg
 │   └── screenshots/
-├── vpc_ipam.db               # SQLite 数据（首次启动自动创建，不入库）
+├── vpc_ipam.db                     # SQLite 数据（首次启动自动创建，不入库）
 ├── LICENSE
 └── README.md
 ```
 
 想改前端就改 `web/index.html`，刷新浏览器即可，没有编译。想改后端就改 `app.py`，重启进程。
+
+### 自己打包
+
+```bash
+pip install pyinstaller==6.22.3
+python -m PyInstaller vpc-ipam.spec --noconfirm --clean
+```
+
+- macOS → `dist/vpc-ipam.app`
+- Windows → `dist/vpc-ipam.exe`
+
+不用手工改 spec：它会按当前系统自动选图标和打包模式。要出正式版就打 tag 推上去，CI 会把三个包一起构建好挂到 Release 上。
 
 ---
 

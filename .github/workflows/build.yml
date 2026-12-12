@@ -1,0 +1,241 @@
+name: build
+
+# 打 tag（v1.0.0 这种）就自动构建三个平台的包并发布 Release；
+# 也可以在 Actions 页面手动点 Run workflow 只构建、不发布。
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  # ────────────────────────────────────────────────────────────
+  # macOS Apple Silicon（M1/M2/M3/M4）
+  # ────────────────────────────────────────────────────────────
+  mac-arm64:
+    name: macOS arm64
+    # macos-15 = Apple Silicon（M1）runner；macos-13 / macos-14 已下线
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 安装 PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller==6.22.3
+
+      - name: 构建 .app
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          VER="${REF_NAME#v}"
+          case "$REF_NAME" in v*) ;; *) VER="1.0.0" ;; esac
+          echo "打包版本: $VER"
+          VPC_IPAM_VERSION="$VER" python -m PyInstaller vpc-ipam.spec --noconfirm --clean
+
+      - name: 冒烟测试（真跑一次，确认不是白屏壳子）
+        run: |
+          BIN="dist/vpc-ipam.app/Contents/MacOS/vpc-ipam"
+          "$BIN" --port 8931 --reset --no-browser &
+          APP_PID=$!
+          for i in $(seq 1 40); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8931/api/data || true)
+            [ "$code" = "200" ] && break
+            sleep 0.5
+          done
+          echo "HTTP=$code"
+          [ "$code" = "200" ] || { echo "启动失败"; exit 1; }
+          curl -s http://127.0.0.1:8931/api/data | python3 -c "import json,sys; d=json.load(sys.stdin); print('vpcs=',len(d['vpcs']),'subnets=',len(d['subnets']),'links=',len(d['links']))"
+          curl -s -o /dev/null -w 'GET / -> %{http_code} %{size_download}B\n' http://127.0.0.1:8931/
+          kill $APP_PID 2>/dev/null || true
+
+      - name: 打包成 zip（ditto 保住 .app 的符号链接）
+        run: ditto -c -k --keepParent dist/vpc-ipam.app vpc-ipam-macos-arm64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-arm64
+          path: vpc-ipam-macos-arm64.zip
+          if-no-files-found: error
+
+  # ────────────────────────────────────────────────────────────
+  # macOS Intel（x64）
+  # ────────────────────────────────────────────────────────────
+  mac-x64:
+    name: macOS x64
+    # Intel runner 现用 -intel 后缀标签；macos-13 已下线
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 安装 PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller==6.22.3
+
+      - name: 构建 .app
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          VER="${REF_NAME#v}"
+          case "$REF_NAME" in v*) ;; *) VER="1.0.0" ;; esac
+          echo "打包版本: $VER"
+          VPC_IPAM_VERSION="$VER" python -m PyInstaller vpc-ipam.spec --noconfirm --clean
+
+      - name: 冒烟测试
+        run: |
+          BIN="dist/vpc-ipam.app/Contents/MacOS/vpc-ipam"
+          file "$BIN"
+          "$BIN" --port 8932 --reset --no-browser &
+          APP_PID=$!
+          for i in $(seq 1 40); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8932/api/data || true)
+            [ "$code" = "200" ] && break
+            sleep 0.5
+          done
+          echo "HTTP=$code"
+          [ "$code" = "200" ] || { echo "启动失败"; exit 1; }
+          kill $APP_PID 2>/dev/null || true
+
+      - name: 打包成 zip
+        run: ditto -c -k --keepParent dist/vpc-ipam.app vpc-ipam-macos-x64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-x64
+          path: vpc-ipam-macos-x64.zip
+          if-no-files-found: error
+
+  # ────────────────────────────────────────────────────────────
+  # Windows x64（单文件 exe）
+  # ────────────────────────────────────────────────────────────
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 安装 PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller==6.22.3
+
+      - name: 构建 exe
+        shell: bash
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          VER="${REF_NAME#v}"
+          case "$REF_NAME" in v*) ;; *) VER="1.0.0" ;; esac
+          echo "打包版本: $VER"
+          VPC_IPAM_VERSION="$VER" python -m PyInstaller vpc-ipam.spec --noconfirm --clean
+
+      - name: 冒烟测试
+        shell: bash
+        run: |
+          ls -la dist/
+          ./dist/vpc-ipam.exe --port 8933 --reset --no-browser &
+          for i in $(seq 1 40); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8933/api/data || true)
+            [ "$code" = "200" ] && break
+            sleep 0.5
+          done
+          echo "HTTP=$code"
+          [ "$code" = "200" ] || { echo "启动失败"; exit 1; }
+          curl -s http://127.0.0.1:8933/api/data | python -c "import json,sys; d=json.load(sys.stdin); print('vpcs=',len(d['vpcs']),'subnets=',len(d['subnets']))"
+          taskkill //F //IM vpc-ipam.exe || true
+
+      - name: 改个能看懂的文件名
+        shell: bash
+        run: cp dist/vpc-ipam.exe vpc-ipam-windows-x64.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: vpc-ipam-windows-x64.exe
+          if-no-files-found: error
+
+  # ────────────────────────────────────────────────────────────
+  # 汇总发布（只有打 tag 时才跑）
+  # ────────────────────────────────────────────────────────────
+  release:
+    name: 发布 Release
+    needs: [mac-arm64, mac-x64, windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: 摊平文件
+        run: |
+          find artifacts -type f | sed 's/^/  /'
+          mkdir -p out
+          find artifacts -type f -exec cp {} out/ \;
+          ls -la out/
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: vpc-ipam ${{ github.ref_name }}
+          tag_name: ${{ github.ref_name }}
+          draft: false
+          prerelease: false
+          files: |
+            out/vpc-ipam-macos-arm64.zip
+            out/vpc-ipam-macos-x64.zip
+            out/vpc-ipam-windows-x64.exe
+          body: |
+            ## 下载哪个？
+
+            | 你的电脑 | 下载 |
+            |---|---|
+            | Mac（Apple 芯片：M1/M2/M3/M4） | `vpc-ipam-macos-arm64.zip` |
+            | Mac（Intel 芯片） | `vpc-ipam-macos-x64.zip` |
+            | Windows 10 / 11 | `vpc-ipam-windows-x64.exe` |
+
+            不确定 Mac 是哪种芯片？点左上角苹果菜单 → 关于本机，看「芯片」那一行。
+
+            ## 怎么用（三步）
+
+            **Windows**
+
+            1. 下载 `vpc-ipam-windows-x64.exe`
+            2. 双击。第一次会弹「Windows 已保护你的电脑」，点「更多信息」→「仍要运行」
+            3. 浏览器自动打开台账页面，开始用
+
+            **macOS**
+
+            1. 下载对应芯片的 zip，解压得到 `vpc-ipam.app`
+            2. 第一次打开：**右键点图标 → 打开 → 再点「打开」**
+               （直接双击会被拦，因为没买苹果开发者签名）
+            3. 浏览器自动打开台账页面，开始用
+
+            如果右键打开还是被拦，在「终端」里执行一次：
+
+            ```bash
+            xattr -dr com.apple.quarantine /Applications/vpc-ipam.app
+            ```
+
+            ## 数据存在哪
+
+            - Windows：`%APPDATA%\vpc-ipam\vpc_ipam.db`
+            - macOS：`~/Library/Application Support/vpc-ipam/vpc_ipam.db`
+
+            升级版本时直接覆盖程序即可，数据库不会丢。想换位置就设环境变量 `VPC_IPAM_HOME`。
+
+            ## 想从源码跑
+
+            ```bash
+            python3 app.py --port 8848
+            ```
+
+            零第三方依赖，Python 3.8+ 即可。

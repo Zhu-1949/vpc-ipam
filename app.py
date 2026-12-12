@@ -13,14 +13,42 @@ import ipaddress
 import json
 import os
 import sqlite3
+import sys
 import threading
+import webbrowser
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.environ.get("VPC_IPAM_DB") or os.path.join(BASE_DIR, "vpc_ipam.db")
-WEB_DIR = os.path.join(BASE_DIR, "web")
+APP_NAME = "vpc-ipam"
+
+# 打包成单文件 exe / .app 后，PyInstaller 会把资源解压到临时目录（退出即删），
+# 所以「程序资源」和「用户数据」必须分开定位，否则用户关掉程序数据就静默丢了。
+FROZEN = bool(getattr(sys, "frozen", False))
+# 资源目录：打包后指向解压出来的临时目录，源码运行时就是本文件所在目录
+RES_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+
+
+def _user_data_dir():
+    """用户数据目录（跨平台），可用 VPC_IPAM_HOME 覆盖。"""
+    env = os.environ.get("VPC_IPAM_HOME")
+    if env:
+        return env
+    home = os.path.expanduser("~")
+    if sys.platform == "darwin":
+        return os.path.join(home, "Library", "Application Support", APP_NAME)
+    if os.name == "nt":
+        base = os.environ.get("APPDATA") or os.path.join(home, "AppData", "Roaming")
+        return os.path.join(base, APP_NAME)
+    return os.path.join(home, ".local", "share", APP_NAME)
+
+
+BASE_DIR = RES_DIR
+# 源码运行：数据库留在项目目录（老行为不变，方便开发）；
+# 打包运行：数据库写用户目录，避免随临时目录一起被清掉。
+_DEFAULT_DB_DIR = _user_data_dir() if FROZEN else BASE_DIR
+DB_PATH = os.environ.get("VPC_IPAM_DB") or os.path.join(_DEFAULT_DB_DIR, "vpc_ipam.db")
+WEB_DIR = os.path.join(RES_DIR, "web")
 WRITE_LOCK = threading.Lock()
 
 SCHEMA = """
@@ -1757,23 +1785,86 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, {"error": "not found"})
 
 
+def _fatal(msg):
+    """打包运行时用系统原生弹窗报错——双击启动的用户看不到控制台。
+    刻意不依赖 tkinter：很多 Python 发行版不带 Tk，弹窗失败就等于静默崩溃。"""
+    try:
+        if sys.platform == "darwin":
+            import subprocess
+            safe = msg.replace("\\", "\\\\").replace('"', '\\"')
+            subprocess.run(
+                ["osascript", "-e",
+                 'display dialog "' + safe + '" with title "' + APP_NAME +
+                 '" buttons {"确定"} default button 1 with icon caution'],
+                timeout=120, check=False)
+            return
+        if os.name == "nt":
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(0, msg, APP_NAME, 0x10)
+            return
+    except Exception:
+        pass
+    sys.stderr.write(msg + "\n")
+
+
+def _bind_server(host, want_port, tries=20):
+    """端口被占用就顺延，避免用户重复双击时打不开。"""
+    last = None
+    for i in range(tries):
+        port = want_port + i
+        try:
+            return ThreadingHTTPServer((host, port), Handler), port
+        except OSError as e:
+            last = e
+            continue
+    raise last
+
+
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description="vpc-ipam —— VPC 地址与互联拓扑台账")
     ap.add_argument("--port", type=int, default=8848)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--reset", action="store_true", help="删除现有数据库后重建演示数据")
+    ap.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
     args = ap.parse_args()
+
+    # 打包运行时数据目录可能还不存在，必须先建，否则 sqlite 打不开
+    db_dir = os.path.dirname(DB_PATH)
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
+
     if args.reset and os.path.exists(DB_PATH):
         os.remove(DB_PATH)
-    init_db()
-    srv = ThreadingHTTPServer((args.host, args.port), Handler)
-    print("vpc-ipam 已启动: http://" + args.host + ":" + str(args.port))
+
+    try:
+        init_db()
+    except Exception as e:
+        _fatal("数据库初始化失败：\n" + str(e) + "\n\n路径：" + DB_PATH)
+        return 1
+
+    try:
+        srv, port = _bind_server(args.host, args.port)
+    except Exception as e:
+        _fatal("端口 " + str(args.port) + " 起不来：\n" + str(e))
+        return 1
+
+    url = "http://" + args.host + ":" + str(port)
+    print(APP_NAME + " 已启动: " + url)
     print("数据库: " + DB_PATH)
+    print("按 Ctrl+C 停止")
+
+    # 双击启动（打包版）自动开浏览器；源码运行默认不开，保持脚本原有行为
+    if FROZEN and not args.no_browser:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         print("已停止")
+    finally:
+        srv.server_close()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main() or 0)
