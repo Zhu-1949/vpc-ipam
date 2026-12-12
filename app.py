@@ -52,6 +52,8 @@ _DEFAULT_DB_DIR = _user_data_dir() if FROZEN else BASE_DIR
 DB_PATH = os.environ.get("VPC_IPAM_DB") or os.path.join(_DEFAULT_DB_DIR, "vpc_ipam.db")
 WEB_DIR = os.path.join(RES_DIR, "web")
 WRITE_LOCK = threading.Lock()
+# 单个请求体上限（字节）。台账类写入都是小 JSON，8MB 已经非常宽松。
+MAX_BODY = 8 * 1024 * 1024
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS res_pools (
@@ -1318,10 +1320,32 @@ def build_data():
                 devices=devices, routes=routes, issues=issues, stats=stats, pos=pos, meta=meta)
 
 
+# Excel / WPS / Numbers 会把 = + - @ 开头的单元格当公式执行。
+# VPC 名称、备注这些字段是用户自己填的，导出时必须以文本形式落地，
+# 否则别人拿导出的 CSV 一打开，=HYPERLINK(...) 或 =cmd|... 就可能被触发。
+_CSV_DANGEROUS = ("=", "+", "-", "@", "\t", "\r", "\n")
+
+
+def _csv_safe(v):
+    if isinstance(v, str) and v and v[0] in _CSV_DANGEROUS:
+        return "'" + v
+    return v
+
+
+class _SafeWriter:
+    """包一层 csv.writer，写每一行前把危险单元格转成文本。"""
+
+    def __init__(self, f):
+        self._w = csv.writer(f)
+
+    def writerow(self, row):
+        self._w.writerow([_csv_safe(v) for v in row])
+
+
 def csv_export(what):
     data = build_data()
     buf = io.StringIO()
-    w = csv.writer(buf)
+    w = _SafeWriter(buf)
     vm = {v["id"]: v["name"] for v in data["vpcs"]}
     if what == "vpcs":
         w.writerow(["name", "cidr", "region", "tenant", "env", "role", "cloud", "cloud_id", "status", "notes", "ext_cidr", "routing_domain"])
@@ -1706,10 +1730,29 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         if not n:
             return {}
+        # 请求体上限：这是单机台账，正常提交都在几十 KB 量级，
+        # 放开 Content-Length 会让一个 2GB 的 body 直接把内存吃光。
+        if n > MAX_BODY:
+            return None
         try:
             return json.loads(self.rfile.read(n).decode("utf-8") or "{}")
         except Exception:
             return {}
+
+    def _cross_site(self):
+        """判断是不是别的站点发来的写请求（CSRF）。
+
+        这个服务没有任何鉴权，安全性完全依赖「只有本机能访问」。
+        浏览器允许跨站直接 POST text/plain（不发预检），所以必须自己看 Origin：
+        只要 Origin 存在且和本机地址不一致，就当成跨站请求拒掉。
+        没有 Origin 的请求（curl、脚本、CSV 导入工具）放行——它们不是浏览器发起的。
+        """
+        origin = self.headers.get("Origin")
+        if not origin:
+            return False
+        allowed = {"http://" + self.headers.get("Host", ""),
+                   "https://" + self.headers.get("Host", "")}
+        return origin not in allowed
 
     def do_GET(self):
         u = urlparse(self.path)
@@ -1733,7 +1776,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         u = urlparse(self.path)
+        if self._cross_site():
+            return self._send(403, {"ok": False,
+                                    "error": "拒绝跨站请求：本服务没有鉴权，只接受本机页面发起的写操作"})
         body = self._body()
+        if body is None:
+            return self._send(413, {"ok": False, "error": "请求体过大（上限 " + str(MAX_BODY) + " 字节）"})
         if u.path == "/api/save":
             ok, res = save_entity(body.get("entity"), body.get("data") or {})
             if ok:
