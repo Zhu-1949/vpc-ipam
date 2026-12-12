@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""打包产物冒烟测试：真的把程序拉起来，打两个接口，再关掉。
+"""Smoke test for the packaged binary: really start it, hit two endpoints, stop it.
 
-刻意用 Python 而不是 bash：Windows 上 Git Bash 后台启动 GUI 子系统进程时，
-步骤会一直等子进程的 stdout 管道关闭，导致 job 挂死；Popen + terminate 没有这个问题。
+Deliberately Python instead of bash: on Windows, launching a GUI-subsystem process
+(PyInstaller console=False exe) in the background from Git Bash makes the step wait
+forever on the child stdout pipe. Popen + terminate does not have that problem.
 
-用法：python3 scripts/smoke_test.py <可执行文件> <端口>
+Output is intentionally ASCII-only: GitHub Actions runners on Windows default to
+cp1252 stdout, and any CJK character would raise UnicodeEncodeError.
+
+Usage: python3 scripts/smoke_test.py <binary> <port>
 """
 import json
 import subprocess
@@ -13,7 +17,16 @@ import time
 import urllib.error
 import urllib.request
 
-TIMEOUT = 90  # 秒。首次启动要解压运行时，给足余量
+TIMEOUT = 90  # seconds; first launch has to unpack the runtime
+
+
+def _ascii_stdout():
+    """Best effort: never crash on an unencodable character."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
 
 def get(url, timeout=3):
@@ -22,13 +35,14 @@ def get(url, timeout=3):
 
 
 def main():
+    _ascii_stdout()
     if len(sys.argv) < 3:
-        print("用法: smoke_test.py <可执行文件> <端口>")
+        print("usage: smoke_test.py <binary> <port>")
         return 2
     binary, port = sys.argv[1], sys.argv[2]
     base = "http://127.0.0.1:" + port
 
-    print("启动:", binary, "端口:", port, flush=True)
+    print("start:", binary, "port:", port, flush=True)
     proc = subprocess.Popen(
         [binary, "--port", port, "--reset", "--no-browser"],
         stdout=subprocess.DEVNULL,
@@ -40,7 +54,7 @@ def main():
         last_err = None
         while time.time() < deadline:
             if proc.poll() is not None:
-                print("进程提前退出，退出码:", proc.returncode)
+                print("process exited early, code:", proc.returncode)
                 return 1
             try:
                 status, body = get(base + "/api/data")
@@ -58,16 +72,16 @@ def main():
                         )
                     )
                     st, html = get(base + "/")
-                    print("GET / -> %d, %d 字节" % (st, len(html)))
+                    print("GET / -> %d, %d bytes" % (st, len(html)))
                     if st != 200 or len(html) < 1000:
-                        print("首页异常，判定白屏")
+                        print("index page looks broken (blank screen)")
                         return 1
-                    print("冒烟测试通过")
+                    print("smoke test PASSED")
                     return 0
             except (urllib.error.URLError, OSError, ValueError) as e:
                 last_err = e
             time.sleep(0.5)
-        print("启动超时（%ds），最后一次错误: %s" % (TIMEOUT, last_err))
+        print("startup timed out (%ds), last error: %s" % (TIMEOUT, last_err))
         return 1
     finally:
         proc.terminate()
@@ -75,7 +89,7 @@ def main():
             proc.wait(timeout=15)
         except subprocess.TimeoutExpired:
             proc.kill()
-        print("已停止进程", flush=True)
+        print("process stopped", flush=True)
 
 
 if __name__ == "__main__":
