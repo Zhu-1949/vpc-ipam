@@ -57,9 +57,9 @@ vpc-ipam 就是这三件事的最小实现：**地址空间 + 互联关系 + 静
 
 | 你的电脑 | 下载 |
 |---|---|
-| Windows 10 / 11 | [vpc-ipam-windows-x64.exe](https://github.com/Zhu-1949/vpc-ipam/releases/latest) |
-| Mac（Apple 芯片 M1/M2/M3/M4） | [vpc-ipam-macos-arm64.zip](https://github.com/Zhu-1949/vpc-ipam/releases/latest) |
-| Mac（Intel 芯片） | [vpc-ipam-macos-x64.zip](https://github.com/Zhu-1949/vpc-ipam/releases/latest) |
+| Windows 10 / 11 | [vpc-ipam-windows-x64.exe](https://github.com/Zhu-1949/vpc-ipam/releases/latest/download/vpc-ipam-windows-x64.exe) |
+| Mac（Apple 芯片 M1/M2/M3/M4） | [vpc-ipam-macos-arm64.zip](https://github.com/Zhu-1949/vpc-ipam/releases/latest/download/vpc-ipam-macos-arm64.zip) |
+| Mac（Intel 芯片） | [vpc-ipam-macos-x64.zip](https://github.com/Zhu-1949/vpc-ipam/releases/latest/download/vpc-ipam-macos-x64.zip) |
 
 > 不确定 Mac 是哪种芯片？左上角苹果菜单 → 关于本机，看「芯片」那一行。
 
