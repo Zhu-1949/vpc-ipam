@@ -5,6 +5,7 @@ vpc_ipam.db-wal
 vpc_ipam.db-shm
 *.db
 *.db-journal
+*.db.bak-*
 
 # Python
 __pycache__/
