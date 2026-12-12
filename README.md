@@ -10,7 +10,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.8%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](./app.py)
-[![Lines](https://img.shields.io/badge/code-3.6k_lines-blue)](./app.py)
+[![Lines](https://img.shields.io/badge/code-3.9k_lines-blue)](./app.py)
 [![License](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![Storage](https://img.shields.io/badge/storage-SQLite%20single--file-003B57?logo=sqlite&logoColor=white)](./app.py)
 [![Checks](https://img.shields.io/badge/health_checks-35-orange)](#体检项这是这个系统真正的价值)
@@ -319,10 +319,9 @@ Region 块 = VPC 块 × 该 region 最大 VPC 数，向上取 2 的幂
 |---|---|
 | 拖动 VPC 区域 | 区域连同里面的子网框、设备一起移动，松手自动存坐标 |
 | 右键 VPC / 设备名称 | 就地改名，`Enter` 保存、`Esc` 取消；重名后端拒绝 |
-| 滚轮 | 以鼠标位置为中心缩放，10%–800% |
+| 滚轮 | 以鼠标位置为中心缩放，30%–300% |
 | 全屏 | 「⛶ 全屏」铺满窗口，`Esc` 退出 |
 | 拖空白处 | 平移画布，距离不设限（无限画布） |
-| 「适应画布」 | 按内容自适应：把所有区域装进视野并居中 |
 | 拖动设备 | 可拖进同 VPC 的其它子网，也可跨 VPC；归属跟着落点变，**IP 不会自动改** |
 | 「重置布局」 | 清掉所有手工坐标，重新跑一遍力学布局 |
 
@@ -495,7 +494,7 @@ meta(k, v)
   └─ 单行键值对，目前只有 dev_subnet_coords=1
 ```
 
-`kind` 取值：`root` / `region` / `vpc`（池），`peering` / `vpn` / `cn2_1124` / `cloud_dedicated`（互联，也支持自定义文本；旧 `dedicated_line` / `cen` 继续兼容显示）。
+`links.kind` 取值：`peering`（对等连接）/ `vpn` / `cn2_1124` / `cloud_dedicated`（云专网）/ `dedicated_line`（专线）/ `cen`（云企业网），也支持自定义文本（如 `SD-WAN`）。资源池只有 `name` 和 `notes`，是平铺标签而不是树，所以没有 `kind` / `parent_id` 字段。
 
 **写入约束**（后端强制，绕过界面也拦）：
 
@@ -509,9 +508,9 @@ meta(k, v)
 
 ```
 vpc-ipam/
-├── app.py                          # 后端，约 1860 行，纯标准库
+├── app.py                          # 后端，约 1965 行，纯标准库
 ├── web/
-│   └── index.html                  # 前端，单文件 SPA（约 1870 行），无构建步骤
+│   └── index.html                  # 前端，单文件 SPA（约 1912 行），无构建步骤
 ├── vpc-ipam.spec                   # PyInstaller 打包配置（mac 出 .app / win 出 .exe）
 ├── build/
 │   └── icon/                       # 应用图标（.icns / .ico 由 icon-1024.png 生成）
