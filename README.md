@@ -14,6 +14,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![Storage](https://img.shields.io/badge/storage-SQLite%20single--file-003B57?logo=sqlite&logoColor=white)](./app.py)
 [![Checks](https://img.shields.io/badge/health_checks-35-orange)](#体检项这是这个系统真正的价值)
+[![Release](https://img.shields.io/github/v/release/Zhu-1949/vpc-ipam?color=4a9eff&label=release)](https://github.com/Zhu-1949/vpc-ipam/releases/latest)
 
 [下载即用](#下载即用) · [它解决什么问题](#它解决什么问题) · [截图](#截图) · [体检项](#体检项这是这个系统真正的价值) · [HTTP 接口](#http-接口) · [和 NetBox 有什么不同](#和-netbox-有什么不同)
 
