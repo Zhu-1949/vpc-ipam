@@ -1622,7 +1622,9 @@ def import_csv(entity, text):
             # 有表头：按列名取，认不出的列直接忽略（导出文件里可能有 status / dx / dy 这些）
             row = {}
             for i, canon in enumerate(head):
-                if canon and i < len(parts) and parts[i] != "":
+                # 空值也要保留：name 这类 NOT NULL 且没有默认值的列如果整列丢掉，
+                # INSERT 时会直接报约束冲突（真实库里有名字为空的子网）
+                if canon and i < len(parts):
                     row[canon] = parts[i]
         else:
             if len(parts) > len(cols):
@@ -1724,8 +1726,10 @@ def import_csv(entity, text):
                     dup = conn.execute("SELECT 1 FROM vpcs WHERE name=?",
                                        (payload.get("name"),)).fetchone() is not None
                 elif entity == "subnet":
-                    dup = conn.execute("SELECT 1 FROM subnets WHERE vpc_id=? AND name=?",
-                                       (payload.get("vpc_id"), payload.get("name"))).fetchone() is not None
+                    # 同一 VPC 里允许有多条同名（甚至同为空名）的子网，靠网段区分
+                    dup = conn.execute("SELECT 1 FROM subnets WHERE vpc_id=? AND name=? AND cidr=?",
+                                       (payload.get("vpc_id"), payload.get("name"),
+                                        payload.get("cidr"))).fetchone() is not None
                 elif entity == "device":
                     dup = conn.execute("SELECT 1 FROM devices WHERE vpc_id=? AND name=?",
                                        (payload.get("vpc_id"), payload.get("name"))).fetchone() is not None
