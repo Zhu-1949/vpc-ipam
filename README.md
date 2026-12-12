@@ -14,7 +14,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![Storage](https://img.shields.io/badge/storage-SQLite%20single--file-003B57?logo=sqlite&logoColor=white)](./app.py)
 [![Checks](https://img.shields.io/badge/health_checks-35-orange)](#体检项这是这个系统真正的价值)
-[![Release](https://img.shields.io/badge/release-v1.0.0-4a9eff)](https://github.com/Zhu-1949/vpc-ipam/releases/latest)
+[![Release](https://img.shields.io/badge/release-v1.1.0-4a9eff)](https://github.com/Zhu-1949/vpc-ipam/releases/latest)
 
 [下载即用](#下载即用) · [它解决什么问题](#它解决什么问题) · [截图](#截图) · [体检项](#体检项这是这个系统真正的价值) · [HTTP 接口](#http-接口) · [和 NetBox 有什么不同](#和-netbox-有什么不同)
 
@@ -554,6 +554,7 @@ vpc-ipam/
 │   ├── logo.svg
 │   └── screenshots/
 ├── vpc_ipam.db                     # SQLite 数据（首次启动自动创建，不入库）
+├── CHANGELOG.md                    # 版本变更记录
 ├── LICENSE
 └── README.md
 ```
