@@ -366,9 +366,11 @@ curl -s -X POST http://127.0.0.1:8848/api/topo/reset -d '{}'
 
 VPC / 子网 / 设备三个页面都有「批量导入」。CSV 首行是列名，`#` 开头是注释。**导入是逐行校验的**：错的行走错误列表（带行号），对的照常写入，不会因为一行坏数据整批失败。
 
+**首行是列名时按列名取值**，所以列的顺序随意、多出来的列会被忽略——这意味着「导出 CSV」出来的文件可以直接原样导回去（`/api/export` 的 `vpcs` / `devices` 都带 `status`、`transit`、`dx`、`dy` 这些内部列，导入时按名字认，认不出的丢弃）。首行不是列名时按固定列序取值，兼容手写的老格式。
+
 ```csv
-name,cidr,region,tenant,env,role,cloud,cloud_id,notes,ext_cidr,routing_domain
-biz-e-prod,10.0.144.0/20,华东1,业务E,prod,spoke,aliyun,vpc-xxxx,新业务E生产,10.1.144.0/20,default
+name,cidr,region,tenant,env,role,transit,cloud,cloud_id,notes,ext_cidr,routing_domain
+biz-e-prod,10.0.144.0/20,华东1,业务E,prod,spoke,0,aliyun,vpc-xxxx,新业务E生产,10.1.144.0/20,default
 ```
 
 ```csv
@@ -376,7 +378,10 @@ name,kind,vpc,subnet,ip,model,status,notes
 fw-hub-01,firewall,sec-hub-01,untrust,10.0.0.10,PA-5220,active,互联网边界
 ```
 
-`kind` 取值：`firewall` / `router` / `switch` / `server`（也认 `防火墙`/`路由器`/`交换机`/`服务器`）。
+- `kind` 取值：`firewall` / `router` / `switch` / `server`（也认 `防火墙`/`路由器`/`交换机`/`服务器`）。
+- `transit` 填 `1` 表示允许作为中转（就是界面上那个「允许作为中转」勾选框）。
+- **导入只增不改**：同名记录已存在就跳过（响应里的 `skipped`），不会覆盖你现有数据。想改就回界面上改，或走 `/api/save`。
+- 字段里带逗号时用双引号包起来（`"业务,A"`），导出时自动加引号。
 
 导出带 UTF-8 BOM，Excel 打开中文不乱码。
 
@@ -391,7 +396,7 @@ fw-hub-01,firewall,sec-hub-01,untrust,10.0.0.10,PA-5220,active,互联网边界
 | GET | `/api/export?what=<type>` | 导出 CSV，`type` 取 `vpcs` / `subnets` / `links` / `devices` / `routes` |
 | POST | `/api/save` | `{"entity":"vpc","data":{...}}`，带 `id` 是改，不带是新增；`entity` 取 `vpc` / `subnet` / `res_pool` / `link` / `device` / `route` |
 | POST | `/api/delete` | `{"entity":"vpc","id":7}` |
-| POST | `/api/import` | `{"entity":"vpc","text":"csv 内容"}` |
+| POST | `/api/import` | `{"entity":"vpc","text":"csv 内容"}`，返回 `inserted` / `skipped` / `errors` |
 | POST | `/api/autolink` | `{"vpc_id":7,"kind":"peering"}` 把某个 VPC 连到 hub；传 `{}` 补齐所有孤岛 |
 | POST | `/api/topo/save` | `{"positions":[{"vpc_id":1,"x":300,"y":200}]}`，整图坐标覆盖写 |
 | POST | `/api/topo/reset` | 清空所有手工坐标 |
@@ -508,9 +513,9 @@ meta(k, v)
 
 ```
 vpc-ipam/
-├── app.py                          # 后端，约 1965 行，纯标准库
+├── app.py                          # 后端，约 2020 行，纯标准库
 ├── web/
-│   └── index.html                  # 前端，单文件 SPA（约 1911 行），无构建步骤
+│   └── index.html                  # 前端，单文件 SPA（约 1913 行），无构建步骤
 ├── vpc-ipam.spec                   # PyInstaller 打包配置（mac 出 .app / win 出 .exe）
 ├── build/
 │   └── icon/                       # 应用图标（.icns / .ico 由 icon-1024.png 生成）

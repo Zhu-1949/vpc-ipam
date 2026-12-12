@@ -1348,9 +1348,11 @@ def csv_export(what):
     w = _SafeWriter(buf)
     vm = {v["id"]: v["name"] for v in data["vpcs"]}
     if what == "vpcs":
-        w.writerow(["name", "cidr", "region", "tenant", "env", "role", "cloud", "cloud_id", "status", "notes", "ext_cidr", "routing_domain"])
+        w.writerow(["name", "cidr", "region", "tenant", "env", "role", "transit", "cloud", "cloud_id",
+                    "status", "notes", "ext_cidr", "routing_domain"])
         for v in data["vpcs"]:
             w.writerow([v["name"], v["cidr"], v["region"], v["tenant"], v["env"], v["role"],
+                        1 if v.get("transit") else 0,
                         v["cloud"], v["cloud_id"], v["status"], v["notes"], v.get("ext_cidr", ""),
                         v.get("routing_domain", "")])
     elif what == "subnets":
@@ -1568,10 +1570,24 @@ def save_entity(entity, payload):
         conn.close()
 
 
+# 没有表头时按这个顺序逐列取；有表头时按表头列名取（见 import_csv）
 IMPORT_COLS = {
-    "vpc":    ["name", "cidr", "region", "tenant", "env", "role", "cloud", "cloud_id", "notes", "ext_cidr", "routing_domain"],
+    "vpc":    ["name", "cidr", "region", "tenant", "env", "role", "transit", "cloud", "cloud_id",
+               "notes", "ext_cidr", "routing_domain", "status"],
     "subnet": ["vpc", "name", "cidr", "az", "purpose", "notes"],
-    "device": ["name", "kind", "vpc", "subnet", "ip", "model", "status", "notes"],
+    "device": ["name", "kind", "vpc", "subnet", "ip", "model", "status", "notes", "dx", "dy"],
+}
+
+# 表头列名 → 内部字段名。导出文件带表头，这样导出的 CSV 能直接导回去。
+IMPORT_ALIAS = {
+    "name": "name", "vpc": "vpc", "vpc_name": "vpc", "vpcs": "vpc", "vpc_id": "vpc",
+    "subnet": "subnet", "subnet_name": "subnet", "cidr": "cidr",
+    "kind": "kind", "ip": "ip", "model": "model", "status": "status",
+    "notes": "notes", "note": "notes", "az": "az", "purpose": "purpose",
+    "region": "region", "tenant": "tenant", "env": "env", "role": "role",
+    "cloud": "cloud", "cloud_id": "cloud_id", "ext_cidr": "ext_cidr",
+    "routing_domain": "routing_domain", "dx": "dx", "dy": "dy",
+    "transit": "transit", "allow_transit": "transit",
 }
 
 
@@ -1581,20 +1597,40 @@ def import_csv(entity, text):
     if not cols:
         return {"ok": False, "error": "不支持的导入类型", "inserted": 0, "errors": []}
     lines = [ln for ln in str(text).replace("\r\n", "\n").replace("\r", "\n").split("\n")]
-    rows, errors = [], []
+    # 用 csv.reader 切列：导出时备注里带逗号会被引号包起来，按逗号硬切会把一列拆成两列
+    parsed = []
     for idx, ln in enumerate(lines, 1):
         s = ln.strip()
         if not s or s.startswith("#"):
             continue
-        parts = [p.strip() for p in s.split(",")]
-        if idx == 1 and parts and parts[0].lower() in ("name", "vpc", "vpc_name"):
-            continue
-        if len(parts) > len(cols):
-            errors.append({"line": idx, "error": "字段过多，最多 " + str(len(cols)) + " 列"})
-            continue
-        while len(parts) < len(cols):
-            parts.append("")
-        rows.append((idx, dict(zip(cols, parts))))
+        try:
+            parts = next(csv.reader([ln]))
+        except Exception:
+            parts = ln.split(",")
+        parsed.append((idx, [p.strip() for p in parts]))
+
+    head = None
+    if parsed:
+        first = [c.strip().lower() for c in parsed[0][1]]
+        if first and first[0] in ("name", "vpc", "vpc_name"):
+            head = [IMPORT_ALIAS.get(c, "") for c in first]
+            parsed = parsed[1:]
+
+    rows, errors = [], []
+    for idx, parts in parsed:
+        if head:
+            # 有表头：按列名取，认不出的列直接忽略（导出文件里可能有 status / dx / dy 这些）
+            row = {}
+            for i, canon in enumerate(head):
+                if canon and i < len(parts) and parts[i] != "":
+                    row[canon] = parts[i]
+        else:
+            if len(parts) > len(cols):
+                errors.append({"line": idx, "error": "字段过多，最多 " + str(len(cols)) + " 列"})
+                continue
+            parts = parts + [""] * (len(cols) - len(parts))
+            row = dict(zip(cols, parts))
+        rows.append((idx, row))
 
     conn = db()
     try:
@@ -1606,6 +1642,7 @@ def import_csv(entity, text):
                 if n:
                     vpc_by_cidr[str(n)] = r["id"]
         inserted = 0
+        skipped = []
         with WRITE_LOCK:
             for line_no, row in rows:
                 payload = dict(row)
@@ -1629,6 +1666,8 @@ def import_csv(entity, text):
                         payload["ext_cidr"] = str(ne0)
                     else:
                         payload["ext_cidr"] = ""
+                    payload["transit"] = 1 if str(payload.get("transit", "")).strip().lower() in (
+                        "1", "true", "yes", "on", "是") else 0
                     payload["created_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
                     payload.setdefault("status", "active")
                     payload["status"] = payload.get("status") or "active"
@@ -1679,6 +1718,20 @@ def import_csv(entity, text):
                     payload["kind"] = k
                     payload["status"] = payload.get("status") or "active"
                 keys = [k for k in payload if k]
+                # 同名已存在就跳过（导入只增不改，绝不覆盖已有记录）
+                dup = False
+                if entity == "vpc":
+                    dup = conn.execute("SELECT 1 FROM vpcs WHERE name=?",
+                                       (payload.get("name"),)).fetchone() is not None
+                elif entity == "subnet":
+                    dup = conn.execute("SELECT 1 FROM subnets WHERE vpc_id=? AND name=?",
+                                       (payload.get("vpc_id"), payload.get("name"))).fetchone() is not None
+                elif entity == "device":
+                    dup = conn.execute("SELECT 1 FROM devices WHERE vpc_id=? AND name=?",
+                                       (payload.get("vpc_id"), payload.get("name"))).fetchone() is not None
+                if dup:
+                    skipped.append(line_no)
+                    continue
                 try:
                     conn.execute(
                         "INSERT INTO " + TABLE[entity] + "(" + ", ".join(keys) + ") VALUES(" +
@@ -1689,7 +1742,8 @@ def import_csv(entity, text):
             conn.commit()
     finally:
         conn.close()
-    return {"ok": True, "inserted": inserted, "errors": errors}
+    return {"ok": True, "inserted": inserted, "skipped": len(skipped),
+            "skipped_lines": skipped, "errors": errors}
 
 
 def delete_entity(entity, rid):
