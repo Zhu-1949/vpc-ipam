@@ -836,7 +836,6 @@ def auto_link(vpc_id=None, kind=None):
         elif len(kind) > 40:
             return False, "互联类型不能超过 40 个字符"
     conn = db()
-    conn = db()
     try:
         with WRITE_LOCK:
             vpcs = [dict(r) for r in conn.execute("SELECT * FROM vpcs").fetchall()]
@@ -1984,7 +1983,17 @@ def main():
             return 1
 
     if args.reset and os.path.exists(DB_PATH):
-        os.remove(DB_PATH)
+        # 关键安全改动：--reset 绝不再直接删除，先把现有库改名备份
+        # 事故背景：一次漏设 VPC_IPAM_DB 的 --reset 直接抹掉了真实台账，且无任何备份
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        bak = DB_PATH + ".bak-" + stamp
+        try:
+            os.replace(DB_PATH, bak)
+            _log("--reset 前已备份旧库 -> " + bak)
+            _say("已备份旧数据库: " + bak)
+        except Exception as e:
+            _fatal("--reset 需要先备份旧库，但备份失败：\n" + str(e) + "\n\n路径：" + DB_PATH)
+            return 1
 
     try:
         init_db()

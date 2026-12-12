@@ -108,7 +108,7 @@ python3 app.py --port 8848 --reset
 |---|---|
 | `--port 8848` | 监听端口，默认 8848；被占用会自动往后顺延 |
 | `--host 127.0.0.1` | 监听地址。要让同事访问就改成 `0.0.0.0` |
-| `--reset` | 清库重灌演示数据 |
+| `--reset` | 重灌演示数据。**不会直接删库**：先把现有库改名备份成 `vpc_ipam.db.bak-YYYYmmdd-HHMMSS` 再建新库，误加这个参数也能从备份捞回来 |
 | `--no-browser` | 不自动开浏览器（默认只有打包版会自动开） |
 
 源码模式下数据库是当前目录下的 `vpc_ipam.db`（SQLite）。想换路径：
@@ -507,7 +507,8 @@ routes(id, vpc_id, dest_cidr, link_id, next_hop, metric, status, notes)
   └─ UNIQUE(vpc_id, dest_cidr)
 
 topo_pos(vpc_id, x, y)
-  └─ vpc_id → vpcs.id ON DELETE CASCADE，只存手工拖动过的坐标
+  └─ vpc_id → vpcs.id ON DELETE CASCADE；存的是整张图所有 VPC 的坐标，
+     每次拖动松手一次性整体提交（不是只存被拖的那个）
 
 devices(id, name, kind, vpc_id, subnet_id, ip, model, status, notes, dx, dy)
   ├─ vpc_id → vpcs.id ON DELETE CASCADE
@@ -538,7 +539,7 @@ meta(k, v)
 
 ```
 vpc-ipam/
-├── app.py                          # 后端，约 2020 行，纯标准库
+├── app.py                          # 后端，约 2030 行，纯标准库
 ├── web/
 │   └── index.html                  # 前端，单文件 SPA（约 1913 行），无构建步骤
 ├── vpc-ipam.spec                   # PyInstaller 打包配置（mac 出 .app / win 出 .exe）
