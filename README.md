@@ -515,6 +515,8 @@ vpc-ipam/
 ├── vpc-ipam.spec                   # PyInstaller 打包配置（mac 出 .app / win 出 .exe）
 ├── build/
 │   └── icon/                       # 应用图标（.icns / .ico 由 icon-1024.png 生成）
+├── scripts/
+│   └── smoke_test.py               # 打包产物冒烟测试（CI 用，也可本地跑）
 ├── .github/
 │   └── workflows/
 │       └── build.yml               # 打 tag 自动构建三平台并发布 Release

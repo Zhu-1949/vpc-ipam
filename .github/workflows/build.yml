@@ -1,7 +1,7 @@
 name: build
 
-# 打 tag（v1.0.0 这种）就自动构建三个平台的包并发布 Release；
-# 也可以在 Actions 页面手动点 Run workflow 只构建、不发布。
+# 打 tag（v1.0.0 这种）自动构建三个平台的包并发布 Release；
+# 也可以在 Actions 页面手动点 Run workflow，只构建不发布。
 on:
   push:
     tags: ["v*"]
@@ -12,11 +12,11 @@ permissions:
 
 jobs:
   # ────────────────────────────────────────────────────────────
-  # macOS Apple Silicon（M1/M2/M3/M4）
+  # macOS Apple Silicon（M1 / M2 / M3 / M4）
   # ────────────────────────────────────────────────────────────
   mac-arm64:
     name: macOS arm64
-    # macos-15 = Apple Silicon（M1）runner；macos-13 / macos-14 已下线
+    # macos-15 = Apple Silicon runner（macos-13 / macos-14 已下线）
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -38,20 +38,7 @@ jobs:
           VPC_IPAM_VERSION="$VER" python -m PyInstaller vpc-ipam.spec --noconfirm --clean
 
       - name: 冒烟测试（真跑一次，确认不是白屏壳子）
-        run: |
-          BIN="dist/vpc-ipam.app/Contents/MacOS/vpc-ipam"
-          "$BIN" --port 8931 --reset --no-browser &
-          APP_PID=$!
-          for i in $(seq 1 40); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8931/api/data || true)
-            [ "$code" = "200" ] && break
-            sleep 0.5
-          done
-          echo "HTTP=$code"
-          [ "$code" = "200" ] || { echo "启动失败"; exit 1; }
-          curl -s http://127.0.0.1:8931/api/data | python3 -c "import json,sys; d=json.load(sys.stdin); print('vpcs=',len(d['vpcs']),'subnets=',len(d['subnets']),'links=',len(d['links']))"
-          curl -s -o /dev/null -w 'GET / -> %{http_code} %{size_download}B\n' http://127.0.0.1:8931/
-          kill $APP_PID 2>/dev/null || true
+        run: python scripts/smoke_test.py dist/vpc-ipam.app/Contents/MacOS/vpc-ipam 8931
 
       - name: 打包成 zip（ditto 保住 .app 的符号链接）
         run: ditto -c -k --keepParent dist/vpc-ipam.app vpc-ipam-macos-arm64.zip
@@ -67,7 +54,7 @@ jobs:
   # ────────────────────────────────────────────────────────────
   mac-x64:
     name: macOS x64
-    # Intel runner 现用 -intel 后缀标签；macos-13 已下线
+    # Intel runner 用 -intel 后缀标签
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
@@ -88,20 +75,13 @@ jobs:
           echo "打包版本: $VER"
           VPC_IPAM_VERSION="$VER" python -m PyInstaller vpc-ipam.spec --noconfirm --clean
 
-      - name: 冒烟测试
+      - name: 确认真的是 x64 产物
         run: |
-          BIN="dist/vpc-ipam.app/Contents/MacOS/vpc-ipam"
-          file "$BIN"
-          "$BIN" --port 8932 --reset --no-browser &
-          APP_PID=$!
-          for i in $(seq 1 40); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8932/api/data || true)
-            [ "$code" = "200" ] && break
-            sleep 0.5
-          done
-          echo "HTTP=$code"
-          [ "$code" = "200" ] || { echo "启动失败"; exit 1; }
-          kill $APP_PID 2>/dev/null || true
+          file dist/vpc-ipam.app/Contents/MacOS/vpc-ipam
+          file dist/vpc-ipam.app/Contents/MacOS/vpc-ipam | grep -q x86_64 || { echo "不是 x64 产物"; exit 1; }
+
+      - name: 冒烟测试
+        run: python scripts/smoke_test.py dist/vpc-ipam.app/Contents/MacOS/vpc-ipam 8932
 
       - name: 打包成 zip
         run: ditto -c -k --keepParent dist/vpc-ipam.app vpc-ipam-macos-x64.zip
@@ -137,21 +117,10 @@ jobs:
           case "$REF_NAME" in v*) ;; *) VER="1.0.0" ;; esac
           echo "打包版本: $VER"
           VPC_IPAM_VERSION="$VER" python -m PyInstaller vpc-ipam.spec --noconfirm --clean
+          ls -la dist/
 
       - name: 冒烟测试
-        shell: bash
-        run: |
-          ls -la dist/
-          ./dist/vpc-ipam.exe --port 8933 --reset --no-browser &
-          for i in $(seq 1 40); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8933/api/data || true)
-            [ "$code" = "200" ] && break
-            sleep 0.5
-          done
-          echo "HTTP=$code"
-          [ "$code" = "200" ] || { echo "启动失败"; exit 1; }
-          curl -s http://127.0.0.1:8933/api/data | python -c "import json,sys; d=json.load(sys.stdin); print('vpcs=',len(d['vpcs']),'subnets=',len(d['subnets']))"
-          taskkill //F //IM vpc-ipam.exe || true
+        run: python scripts/smoke_test.py dist/vpc-ipam.exe 8933
 
       - name: 改个能看懂的文件名
         shell: bash
@@ -198,9 +167,9 @@ jobs:
 
             | 你的电脑 | 下载 |
             |---|---|
+            | Windows 10 / 11 | `vpc-ipam-windows-x64.exe` |
             | Mac（Apple 芯片：M1/M2/M3/M4） | `vpc-ipam-macos-arm64.zip` |
             | Mac（Intel 芯片） | `vpc-ipam-macos-x64.zip` |
-            | Windows 10 / 11 | `vpc-ipam-windows-x64.exe` |
 
             不确定 Mac 是哪种芯片？点左上角苹果菜单 → 关于本机，看「芯片」那一行。
 
