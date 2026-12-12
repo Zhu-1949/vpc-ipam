@@ -11,17 +11,20 @@ cp1252 stdout, and any CJK character would raise UnicodeEncodeError.
 Usage: python3 scripts/smoke_test.py <binary> <port>
 """
 import json
+import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 
-TIMEOUT = 90  # seconds; first launch has to unpack the runtime
+TIMEOUT = 180  # seconds; onefile builds unpack a ~10 MB runtime on first launch
 
 
-def _ascii_stdout():
-    """Best effort: never crash on an unencodable character."""
+def _safe_streams():
+    """Never crash on an unencodable character."""
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
@@ -34,19 +37,39 @@ def get(url, timeout=3):
         return r.status, r.read()
 
 
+def dump_log(home):
+    """Print the app-written log: a windowed build has no usable stdout."""
+    path = os.path.join(home, "vpc-ipam.log")
+    if not os.path.exists(path):
+        print("no log file at", path)
+        return
+    print("--- app log (" + path + ") ---")
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        sys.stdout.write(f.read())
+    print("--- end log ---")
+
+
 def main():
-    _ascii_stdout()
+    _safe_streams()
     if len(sys.argv) < 3:
         print("usage: smoke_test.py <binary> <port>")
         return 2
     binary, port = sys.argv[1], sys.argv[2]
     base = "http://127.0.0.1:" + port
 
-    print("start:", binary, "port:", port, flush=True)
+    # Isolated data dir so the run cannot touch a real installation, and so we
+    # know exactly where the app log lands.
+    home = tempfile.mkdtemp(prefix="vpc-ipam-smoke-")
+    env = dict(os.environ)
+    env["VPC_IPAM_HOME"] = home
+    env["VPC_IPAM_NO_DIALOG"] = "1"  # a native error dialog would block forever on CI
+
+    print("start:", binary, "port:", port, "home:", home, flush=True)
     proc = subprocess.Popen(
         [binary, "--port", port, "--reset", "--no-browser"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        env=env,
     )
 
     try:
@@ -55,6 +78,7 @@ def main():
         while time.time() < deadline:
             if proc.poll() is not None:
                 print("process exited early, code:", proc.returncode)
+                dump_log(home)
                 return 1
             try:
                 status, body = get(base + "/api/data")
@@ -75,6 +99,7 @@ def main():
                     print("GET / -> %d, %d bytes" % (st, len(html)))
                     if st != 200 or len(html) < 1000:
                         print("index page looks broken (blank screen)")
+                        dump_log(home)
                         return 1
                     print("smoke test PASSED")
                     return 0
@@ -82,6 +107,7 @@ def main():
                 last_err = e
             time.sleep(0.5)
         print("startup timed out (%ds), last error: %s" % (TIMEOUT, last_err))
+        dump_log(home)
         return 1
     finally:
         proc.terminate()
@@ -90,6 +116,7 @@ def main():
         except subprocess.TimeoutExpired:
             proc.kill()
         print("process stopped", flush=True)
+        shutil.rmtree(home, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -21,6 +21,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 APP_NAME = "vpc-ipam"
+# 打包时由 PyInstaller 通过 VPC_IPAM_VERSION 注入；源码运行时是开发版本号
+VERSION = os.environ.get("VPC_IPAM_VERSION", "dev")
 
 # 打包成单文件 exe / .app 后，PyInstaller 会把资源解压到临时目录（退出即删），
 # 所以「程序资源」和「用户数据」必须分开定位，否则用户关掉程序数据就静默丢了。
@@ -1785,9 +1787,44 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, {"error": "not found"})
 
 
+def _log(msg):
+    """把启动信息写进数据目录的 vpc-ipam.log。
+
+    打包成窗口模式（console=False）后 sys.stdout / sys.stderr 是空写入器，
+    用户双击启动失败时什么都看不到；有了这个文件，冒烟测试和排障都有据可查。
+    """
+    try:
+        d = os.path.dirname(DB_PATH) or "."
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "vpc-ipam.log"), "a", encoding="utf-8") as f:
+            f.write(datetime.now().strftime("%Y-%m-%d %H:%M:%S") + " " + msg + "\n")
+    except Exception:
+        pass
+
+
+def _say(msg):
+    """print 的安全版本。
+
+    Windows 窗口模式（console=False）下 PyInstaller 会把 sys.stdout 置成 None，
+    直接 print 会抛 AttributeError，把刚起来的进程带崩。
+    """
+    try:
+        if sys.stdout is not None:
+            print(msg, flush=True)
+    except Exception:
+        pass
+
+
 def _fatal(msg):
     """打包运行时用系统原生弹窗报错——双击启动的用户看不到控制台。
-    刻意不依赖 tkinter：很多 Python 发行版不带 Tk，弹窗失败就等于静默崩溃。"""
+    刻意不依赖 tkinter：很多 Python 发行版不带 Tk，弹窗失败就等于静默崩溃。
+
+    设了 VPC_IPAM_NO_DIALOG=1 就不弹窗，只写 stderr：CI / 无桌面环境里
+    原生弹窗会永久阻塞，进程看起来"启动了但打不开"。"""
+    sys.stderr.write(msg + "\n")
+    sys.stderr.flush()
+    if os.environ.get("VPC_IPAM_NO_DIALOG"):
+        return
     try:
         if sys.platform == "darwin":
             import subprocess
@@ -1828,10 +1865,17 @@ def main():
     ap.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
     args = ap.parse_args()
 
+    _log("启动 版本=" + VERSION + " frozen=" + str(FROZEN) + " 参数=" + repr(sys.argv[1:]))
+    _log("数据目录=" + DB_PATH)
+
     # 打包运行时数据目录可能还不存在，必须先建，否则 sqlite 打不开
     db_dir = os.path.dirname(DB_PATH)
     if db_dir:
-        os.makedirs(db_dir, exist_ok=True)
+        try:
+            os.makedirs(db_dir, exist_ok=True)
+        except Exception as e:
+            _fatal("无法创建数据目录：\n" + str(e) + "\n\n路径：" + db_dir)
+            return 1
 
     if args.reset and os.path.exists(DB_PATH):
         os.remove(DB_PATH)
@@ -1841,6 +1885,7 @@ def main():
     except Exception as e:
         _fatal("数据库初始化失败：\n" + str(e) + "\n\n路径：" + DB_PATH)
         return 1
+    _log("数据库就绪")
 
     try:
         srv, port = _bind_server(args.host, args.port)
@@ -1849,9 +1894,10 @@ def main():
         return 1
 
     url = "http://" + args.host + ":" + str(port)
-    print(APP_NAME + " 已启动: " + url)
-    print("数据库: " + DB_PATH)
-    print("按 Ctrl+C 停止")
+    _log("已监听 " + url)
+    _say(APP_NAME + " 已启动: " + url)
+    _say("数据库: " + DB_PATH)
+    _say("按 Ctrl+C 停止")
 
     # 双击启动（打包版）自动开浏览器；源码运行默认不开，保持脚本原有行为
     if FROZEN and not args.no_browser:
@@ -1860,9 +1906,10 @@ def main():
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
-        print("已停止")
+        _say("已停止")
     finally:
         srv.server_close()
+    _log("已退出")
     return 0
 
 
