@@ -7,6 +7,7 @@
 """
 
 import argparse
+import base64
 import csv
 import io
 import ipaddress
@@ -16,9 +17,11 @@ import sqlite3
 import sys
 import threading
 import webbrowser
+import zipfile
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
+from xml.etree import ElementTree as ET
 
 APP_NAME = "vpc-ipam"
 # 打包时由 PyInstaller 通过 VPC_IPAM_VERSION 注入；源码运行时是开发版本号
@@ -54,6 +57,8 @@ WEB_DIR = os.path.join(RES_DIR, "web")
 WRITE_LOCK = threading.Lock()
 # 单个请求体上限（字节）。台账类写入都是小 JSON，8MB 已经非常宽松。
 MAX_BODY = 8 * 1024 * 1024
+# 结构化拓扑导出单独限流，位图由浏览器本地生成
+MAX_EXPORT_BODY = 64 * 1024 * 1024
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS res_pools (
@@ -118,7 +123,9 @@ CREATE TABLE IF NOT EXISTS devices (
   status    TEXT NOT NULL DEFAULT 'active',
   notes     TEXT NOT NULL DEFAULT '',
   dx        REAL NOT NULL DEFAULT 0,
-  dy        REAL NOT NULL DEFAULT 0
+  dy        REAL NOT NULL DEFAULT 0,
+  link_id   INTEGER REFERENCES links(id) ON DELETE CASCADE,
+  cepe      TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_devices_vpc ON devices(vpc_id);
 CREATE TABLE IF NOT EXISTS routes (
@@ -148,6 +155,10 @@ FIELDS = {
 TABLE = {"res_pool": "res_pools", "vpc": "vpcs",
          "subnet": "subnets", "link": "links", "device": "devices", "route": "routes"}
 
+CEPE_KINDS = ("vpn", "cn2_1124", "cloud_dedicated")
+CEPE_KEYS = ("a_ce", "a_pe", "b_ce", "b_pe")
+CEPE_LABELS = {"a_ce": "A 端 CE", "a_pe": "A 端 PE", "b_ce": "B 端 CE", "b_pe": "B 端 PE"}
+
 
 def db():
     conn = sqlite3.connect(DB_PATH, timeout=10)
@@ -156,7 +167,7 @@ def db():
     return conn
 
 
-def init_db():
+def init_db(demo=False):
     conn = db()
     try:
         conn.executescript(SCHEMA)
@@ -171,9 +182,15 @@ def init_db():
             conn.execute("ALTER TABLE vpcs ADD COLUMN routing_domain TEXT NOT NULL DEFAULT ''")
         if need_res:
             conn.execute("ALTER TABLE vpcs ADD COLUMN res_pool_id INTEGER REFERENCES res_pools(id) ON DELETE SET NULL")
+        dcols = {row["name"] for row in conn.execute("PRAGMA table_info(devices)")}
+        if "link_id" not in dcols:
+            conn.execute("ALTER TABLE devices ADD COLUMN link_id INTEGER REFERENCES links(id) ON DELETE CASCADE")
+        if "cepe" not in dcols:
+            conn.execute("ALTER TABLE devices ADD COLUMN cepe TEXT NOT NULL DEFAULT ''")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_devices_link ON devices(link_id)")
         conn.commit()
-        # 内置三个资源池：只在资源池表为空时播种，用户删掉后不会被重新加回
-        if conn.execute("SELECT COUNT(*) c FROM res_pools").fetchone()["c"] == 0:
+        # 首次启动空库；只为显式演示和旧库迁移准备默认资源池。
+        if (demo or (need_res and conn.execute("SELECT 1 FROM vpcs LIMIT 1").fetchone())) and conn.execute("SELECT COUNT(*) c FROM res_pools").fetchone()["c"] == 0:
             for nm, note in (("上海4", "默认资源池"), ("苏州", ""), ("内蒙3", "")):
                 conn.execute("INSERT INTO res_pools(name,notes) VALUES(?,?)", (nm, note))
             conn.commit()
@@ -182,9 +199,7 @@ def init_db():
             conn.execute("UPDATE vpcs SET res_pool_id=(SELECT id FROM res_pools WHERE name='上海4') "
                          "WHERE res_pool_id IS NULL")
             conn.commit()
-        # 只在全新空库里播种演示数据。用户把 VPC 删空是正常操作，不能在重启时把演示数据塞回去
-        vpcs_empty = conn.execute("SELECT COUNT(*) c FROM vpcs").fetchone()["c"] == 0
-        if vpcs_empty:
+        if demo and not conn.execute("SELECT 1 FROM vpcs LIMIT 1").fetchone():
             seed(conn)
     finally:
         conn.close()
@@ -272,6 +287,13 @@ def seed(conn):
             "(SELECT s.id FROM subnets s JOIN vpcs v ON v.id=s.vpc_id WHERE v.name=? AND s.name=?),"
             "?,?,'active',?,?,?",
             (name, kind, vname, vname, sname, ip, model, notes, dx, dy))
+    # 演示的 cloud_dedicated / cn2_1124 互联也带上 4 个 CE/PE 地址，与正常保存一致（自动生成 8 台 router 设备）
+    for lname, addrs in [
+        ("hub<->app-c-prod", {"a_ce": "192.0.2.1", "a_pe": "192.0.2.2", "b_ce": "192.0.2.3", "b_pe": "192.0.2.4"}),
+        ("hub<->bigdata-d",  {"a_ce": "198.51.100.1", "a_pe": "198.51.100.2", "b_ce": "198.51.100.3", "b_pe": "198.51.100.4"}),
+    ]:
+        lrow = conn.execute("SELECT id,a_vpc_id,b_vpc_id FROM links WHERE name=?", (lname,)).fetchone()
+        _sync_cepe_devices(conn, lrow["id"], lrow["a_vpc_id"], lrow["b_vpc_id"], addrs)
     conn.commit()
 
 
@@ -294,6 +316,34 @@ def _ip(s):
         return ipaddress.ip_address(str(s).strip())
     except Exception:
         return None
+
+
+def _ip_host(s):
+    """取地址部分：兼容纯 IP 与带 /掩码 的 IPv4（CE/PE 常见写法 192.0.2.250/30）。"""
+    t = str(s or "").strip()
+    if not t:
+        return None
+    if "/" in t:
+        try:
+            iface = ipaddress.ip_interface(t)
+        except Exception:
+            return None
+        return iface.ip if iface.version == 4 else None
+    return _ip(t)
+
+
+def _cepe_ip(s):
+    """CE/PE 地址：合法 IPv4，允许带 /掩码；带掩码保留规范化写法，不带掩码只存 IP。"""
+    t = str(s or "").strip()
+    if not t:
+        return None
+    try:
+        iface = ipaddress.ip_interface(t)
+    except Exception:
+        return None
+    if iface.version != 4:
+        return None
+    return str(iface) if "/" in t else str(iface.ip)
 
 
 def _ip_in(addr, net):
@@ -474,7 +524,7 @@ def _device_at(dest, devices, vpc_id):
     for d in devices or []:
         if d.get("vpc_id") != vpc_id:
             continue
-        ip = _ip(d.get("ip"))
+        ip = _ip_host(d.get("ip"))
         if ip == addr:
             return d
     return None
@@ -771,6 +821,310 @@ def path_query(src_vpc_id, target):
                             "vpcs": {"forward": fwd["vpcs"], "reverse": rev["vpcs"]}})
 
 
+
+
+def _ip_int(n):
+    return int(n.network_address), int(n.broadcast_address)
+
+
+def ip_query(query):
+    """IP / 网段查询：只读，不登记。
+
+    分层判定顺序：VPC 主/扩展网段 → 子网 → 设备（含 CE/PE 自动设备）→ 未登记且无设备占用才可用。
+    单 IP 返回归属与占用情况；网段返回每个已登记 VPC / 子网的重叠、覆盖与可用区间。"""
+    raw = str(query if query is not None else "").strip()
+    if not raw:
+        return {"ok": False, "error": "请输入 IP 或网段，例如 10.0.1.25 或 10.0.1.0/24"}
+    is_range = "/" in raw
+    ip = None
+    if is_range:
+        try:
+            net = ipaddress.ip_network(raw, strict=False)
+        except ValueError as e:
+            return {"ok": False, "error": "网段格式不对：" + str(e)}
+        if net.version != 4:
+            return {"ok": False, "error": "只支持 IPv4 地址或网段"}
+    else:
+        try:
+            ip = ipaddress.ip_address(raw)
+        except ValueError:
+            return {"ok": False, "error": "IP 格式不对，应形如 10.0.1.25 或 10.0.1.0/24"}
+        if ip.version != 4:
+            return {"ok": False, "error": "只支持 IPv4 地址或网段"}
+        net = ipaddress.ip_network(str(ip) + "/32")
+    conn = db()
+    try:
+        vpcs = [dict(x) for x in conn.execute("SELECT * FROM vpcs ORDER BY id")]
+        subnets = [dict(x) for x in conn.execute("SELECT * FROM subnets ORDER BY cidr")]
+        devices = [dict(x) for x in conn.execute("SELECT * FROM devices ORDER BY id")]
+        links = [dict(x) for x in conn.execute("SELECT * FROM links ORDER BY id")]
+    finally:
+        conn.close()
+    vmap = {v["id"]: v for v in vpcs}
+    smap = {s["id"]: s for s in subnets}
+    lmap = {l["id"]: l for l in links}
+    qs, qe = _ip_int(net)
+    blocks = []
+    special = None
+
+    def match_network(raw_cidr):
+        n = _net(raw_cidr)
+        if n is None or n.version != 4 or not n.overlaps(net):
+            return None
+        if is_range:
+            lo, hi = _ip_int(n)
+            blocks.append((max(qs, lo), min(qe, hi)))
+        return n
+
+    # —— 1) VPC 主/扩展网段：包含、被包含、部分重叠都列出来 ——
+    vpc_hits = []
+    for v in vpcs:
+        for role, raw_c in (("主网段", v.get("cidr")), ("扩展网段", v.get("ext_cidr"))):
+            n = match_network(raw_c)
+            if n is None:
+                continue
+            kind = "contain" if net.subnet_of(n) else "inside"
+            vpc_hits.append({"vpc_id": v["id"], "vpc_name": v.get("name", ""),
+                             "role": v.get("role", ""), "cidr_role": role,
+                             "cidr": str(n), "kind": kind})
+    # —— 2) 子网 ——
+    sub_hits = []
+    for s in subnets:
+        n = match_network(s.get("cidr"))
+        if n is None:
+            continue
+        kind = "contain" if net.subnet_of(n) else "inside"
+        # 单 IP 查询本身是 /32，网络和广播地址按实际子网判断。
+        if not is_range and n.prefixlen < 31:
+            if ip == n.network_address:
+                special = "网络地址"
+            elif ip == n.broadcast_address:
+                special = "广播地址"
+        v = vmap.get(s.get("vpc_id")) or {}
+        sub_hits.append({"subnet_id": s["id"], "subnet_name": s.get("name", ""),
+                         "subnet_cidr": str(n), "vpc_id": s.get("vpc_id"),
+                         "vpc_name": v.get("name", ""), "purpose": s.get("purpose", ""),
+                         "kind": kind})
+    # —— 3) 设备（含 CE/PE 自动生成的 router）——
+    dev_hits = []
+    for d in devices:
+        a = _ip_host(d.get("ip"))
+        if a is None or a.version != 4 or a not in net:
+            continue
+        if is_range:
+            # CE/PE 可能在所有登记网段之外，仅扣除设备地址，不扣整个掩码段。
+            blocks.append((int(a), int(a)))
+        v = vmap.get(d.get("vpc_id")) or {}
+        s = smap.get(d.get("subnet_id")) or {}
+        l = lmap.get(d.get("link_id")) or {}
+        dev_hits.append({"device_id": d["id"], "name": d.get("name", ""),
+                         "kind": d.get("kind", ""), "ip": str(a),
+                         "ip_raw": d.get("ip", ""), "cepe": d.get("cepe") or "",
+                         "vpc_id": d.get("vpc_id"), "vpc_name": v.get("name", ""),
+                         "subnet_name": s.get("name", ""), "subnet_cidr": s.get("cidr", ""),
+                         "link_id": d.get("link_id"), "link_name": l.get("name", ""),
+                         "status": d.get("status", "")})
+    base = {"ok": True, "input": raw, "is_range": is_range,
+            "normalized": str(net) if is_range else str(ip),
+            "vpc_hits": vpc_hits, "subnet_hits": sub_hits, "device_hits": dev_hits}
+
+    if not is_range:
+        # 单 IP ——
+        used = bool(dev_hits)
+        inside = bool(sub_hits or vpc_hits)
+        owners = []
+        for h in sub_hits:
+            owners.append({"type": "subnet", "name": h["subnet_name"], "cidr": h["subnet_cidr"],
+                           "vpc_id": h["vpc_id"], "vpc_name": h["vpc_name"], "subnet_id": h["subnet_id"]})
+        for h in vpc_hits:
+            owners.append({"type": "vpc", "name": h["vpc_name"], "cidr": h["cidr"],
+                           "vpc_id": h["vpc_id"], "cidr_role": h["cidr_role"]})
+        if used:
+            verdict = "used"
+            label = "已占用"
+            summary = "已被设备 " + dev_hits[0]["name"] + " 使用"
+        elif sub_hits:
+            verdict = "allocated"
+            label = "已登记未占用"
+            summary = "落在子网 " + sub_hits[0]["subnet_name"] + " 内，尚未分配给设备"
+        elif vpc_hits:
+            verdict = "allocated"
+            label = "已登记未占用"
+            summary = "落在 VPC 网段 " + vpc_hits[0]["vpc_name"] + " 内，尚未建子网/设备"
+        else:
+            verdict = "free"
+            label = "未登记 · 可用"
+            summary = "不在任何已登记 VPC / 子网网段内"
+        return dict(base, verdict=verdict, label=label, summary=summary,
+                    used=used, inside=inside, special=special, owners=owners)
+
+    # 网段查询 ——
+    covered_by_subnets = [h for h in sub_hits if h["kind"] == "contain"]
+    covered_by_vpcs = [h for h in vpc_hits if h["kind"] == "contain"]
+    partial = [h for h in sub_hits + vpc_hits if h["kind"] != "contain"]
+    # 合并重叠及相邻的登记网段和设备地址，求补集。
+    blocks.sort()
+    merged = []
+    for lo, hi in blocks:
+        if merged and lo <= merged[-1][1] + 1:
+            if hi > merged[-1][1]:
+                merged[-1] = (merged[-1][0], hi)
+        else:
+            merged.append((lo, hi))
+    free = []
+    cur = qs
+    for lo, hi in merged:
+        if cur < lo:
+            free.append((cur, lo - 1))
+        cur = max(cur, hi + 1)
+    if cur <= qe:
+        free.append((cur, qe))
+    # 只截断展示，计数使用全部可用区间。
+    free_disp = []
+    for a, b in free[:16]:
+        free_disp.append({"start": str(ipaddress.ip_address(a)), "end": str(ipaddress.ip_address(b)),
+                          "count": b - a + 1})
+    if not merged:
+        verdict = "free"
+        label = "未登记 · 可用"
+        summary = "该网段没有已登记网段或设备占用，全部可用"
+    elif not free:
+        verdict = "used"
+        label = "已被覆盖"
+        summary = "查询网段已被登记网段或设备地址完全覆盖"
+    else:
+        verdict = "partial"
+        label = "部分重叠"
+        summary = "部分地址已被登记网段或设备占用"
+    return dict(base, verdict=verdict, label=label, summary=summary,
+                overlap_count=len(merged), covered_by_subnets=len(covered_by_subnets),
+                covered_by_vpcs=len(covered_by_vpcs), partial_hits=partial,
+                free_ranges=free_disp, free_count=sum(hi - lo + 1 for lo, hi in free),
+                free_truncated=len(free) > 16, total_count=qe - qs + 1)
+
+
+def topo_export(body):
+    """仅接收结构化图元，不执行客户端脚本或启动外部渲染器。"""
+    import math
+    import re
+    fmt = body.get("format")
+    desc = body.get("desc")
+    if fmt not in ("drawio", "vsdx") or not isinstance(desc, dict):
+        raise ValueError("请选择 drawio 或 vsdx 并提供拓扑描述")
+    def number(x):
+        n = float(x)
+        if not math.isfinite(n) or abs(n) > 1000000:
+            raise ValueError("坐标越界")
+        return n
+    def color(x):
+        if not isinstance(x, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", x):
+            raise ValueError("颜色格式错误")
+        return x
+    width, height = number(desc["pageW"]), number(desc["pageH"])
+    bg = color(desc["background"])
+    nodes, edges = desc["nodes"], desc["edges"]
+    if not isinstance(nodes, list) or not isinstance(edges, list) or not nodes or min(width,height)<=0 or len(nodes)+len(edges)>30000:
+        raise ValueError("画布为空或图元过多")
+    ids = {}
+    for i, n in enumerate(nodes, 2):
+        if not isinstance(n, dict) or n["id"] in ids:
+            raise ValueError("节点无效或重复")
+        ids[n["id"]] = str(i)
+    def xml(root):
+        return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    sub = ET.SubElement
+    graph = ET.Element("mxfile", host="vpc-ipam")
+    diagram = sub(graph, "diagram", name="网络拓扑", id="network")
+    model = sub(diagram, "mxGraphModel", pageWidth=str(width), pageHeight=str(height), background=bg)
+    root = sub(model,"root")
+    sub(root,"mxCell",id="0")
+    sub(root,"mxCell",id="1",parent="0")
+    ns = "http://schemas.microsoft.com/office/visio/2012/main"
+    page = ET.Element("PageContents", xmlns=ns)
+    shapes = sub(page,"Shapes")
+    def cells(parent, **values):
+        for key, val in values.items():
+            sub(parent,"Cell",N=key,V=str(val))
+    def shape(idx,x,y,w,h,fill,line,ink,label,size,edge=False,center=False):
+        # Visio 使用英寸，原点在左下。连线采用局部坐标和旋转角。
+        x,y,w,h = x/96,(height-y)/96,w/96,-h/96
+        cx,cy = x+w/2,y+h/2
+        s = sub(shapes,"Shape",ID=str(idx),Type="Shape",NameU="Shape."+str(idx))
+        if edge:
+            cells(s,BeginX=x,BeginY=y,EndX=x+w,EndY=y+h,Angle=math.atan2(h,w))
+            w,h = math.hypot(w,h),0
+        else:
+            h = -h
+        cells(s,PinX=cx,PinY=cy,Width=w,Height=h,LocPinX=w/2,LocPinY=h/2,
+              FillForegnd=fill,FillPattern=int(not edge),LineColor=line,LinePattern=1,
+              LineWeight=0.014,VerticalAlign=1 if edge or center else 0,TopMargin=0.035)
+        if label:
+            cells(sub(sub(s,"Section",N="Character"),"Row",IX="0"),Color=ink,Size=size/96)
+            cells(sub(sub(s,"Section",N="Paragraph"),"Row",IX="0"),HorzAlign=1)
+            if edge:
+                cells(s,TxtWidth=max(w,1.5),TxtHeight=0.24,TxtPinX=w/2,TxtPinY=0.13,TxtLocPinX=max(w,1.5)/2,TxtLocPinY=0.12)
+        geo=sub(s,"Section",N="Geometry",IX="0")
+        cells(geo,NoFill=int(edge),NoLine=0)
+        points=[(0,0),(w,0)]
+        if not edge:
+            points.extend([(w,h),(0,h),(0,0)])
+        for j,(u,v) in enumerate(points,1):
+            cells(sub(geo,"Row",T="MoveTo" if j==1 else "LineTo",IX=str(j)),X=u,Y=v)
+        if label:
+            sub(s,"Text").text=label
+    shape(1,0,0,width,height,bg,bg,bg,"",10)
+    for i,e in enumerate(edges,len(nodes)+2):
+        if not isinstance(e,dict):
+            raise ValueError("连线格式有误")
+        a,b=ids[e["source"]],ids[e["target"]]
+        line=color(e["strokeColor"])
+        label=str(e.get("label", ""))
+        x,y,u,v=(number(e[k]) for k in ("x1","y1","x2","y2"))
+        if u<x:
+            x,y,u,v=u,v,x,y
+        shape(i,x,y,u-x,v-y,bg,line,line,label,10,True)
+        style=f"endArrow=none;strokeColor={line};fontColor={line};labelBackgroundColor={bg};html=0;"
+        c=sub(root,"mxCell",id=str(i),parent="1",edge="1",source=a,target=b,value=label,style=style)
+        sub(c,"mxGeometry",{"as":"geometry","relative":"1"})
+    for n in nodes:
+        idx=ids[n["id"]]
+        x,y,w,h=(number(n[k]) for k in ("x","y","w","h"))
+        if min(w,h)<=0:
+            raise ValueError("图元尺寸无效")
+        fill,line,ink=(color(n[k]) for k in ("fillColor","strokeColor","textColor"))
+        size=number(n.get("fontSize",11))
+        label=str(n.get("label",""))
+        center = n.get("kind") == "device"
+        shape(idx,x,y,w,h,fill,line,ink,label,size,center=center)
+        style=(f"rounded=1;html=0;whiteSpace=wrap;verticalAlign=top;spacingTop=3;fontSize={size};"
+               f"fillColor={fill};strokeColor={line};fontColor={ink};")
+        if center:
+            style=style.replace("verticalAlign=top", "verticalAlign=middle")
+        c=sub(root,"mxCell",id=idx,parent="1",vertex="1",value=label,style=style)
+        sub(c,"mxGeometry",{"as":"geometry"},x=str(x),y=str(y),width=str(w),height=str(h))
+    if fmt=="drawio":
+        return xml(graph), "application/xml"
+    types=ET.Element("Types",xmlns="http://schemas.openxmlformats.org/package/2006/content-types")
+    sub(types,"Default",Extension="rels",ContentType="application/vnd.openxmlformats-package.relationships+xml")
+    pages=ET.Element("Pages",xmlns=ns)
+    p=sub(pages,"Page",ID="0",Name="网络拓扑",NameU="Page-1")
+    cells(sub(p,"PageSheet"),PageWidth=width/96,PageHeight=height/96)
+    sub(p,"Rel",{"xmlns:r":"http://schemas.openxmlformats.org/officeDocument/2006/relationships","r:id":"rId1"})
+    buf=io.BytesIO()
+    with zipfile.ZipFile(buf,"w",zipfile.ZIP_DEFLATED) as z:
+        for path,kind,tree,relpath,target,relation in [
+            ("visio/document.xml","drawing.main",ET.Element("VisioDocument",xmlns=ns),"_rels/.rels","visio/document.xml","document"),
+            ("visio/pages/pages.xml","pages",pages,"visio/_rels/document.xml.rels","pages/pages.xml","pages"),
+            ("visio/pages/page1.xml","page",page,"visio/pages/_rels/pages.xml.rels","page1.xml","page")]:
+            sub(types,"Override",PartName="/"+path,ContentType="application/vnd.ms-visio."+kind+"+xml")
+            rel=ET.Element("Relationships",xmlns="http://schemas.openxmlformats.org/package/2006/relationships")
+            sub(rel,"Relationship",Id="rId1",Type="http://schemas.microsoft.com/visio/2010/relationships/"+relation,Target=target)
+            z.writestr(relpath,xml(rel))
+            z.writestr(path,xml(tree))
+        z.writestr("[Content_Types].xml",xml(types))
+    return buf.getvalue(), "application/vnd.ms-visio.drawing"
+
+
 def _topo_graph(vpcs, links):
     """一次建图，供网段重叠条件判定与连通域体检共用。"""
     deg, peer = {}, {}
@@ -822,70 +1176,6 @@ def _link_guard(conn, a_id, b_id, exclude_id=None):
         return False, ("%s 与 %s 之间已经有一条互联了（#%d），不能重复登记。"
                        % (m[a_id]["name"], m[b_id]["name"], dup["id"]))
     return True, ""
-
-
-def auto_link(vpc_id=None, kind=None):
-    """把 VPC 连到中心 HUB。vpc_id 为空时补齐所有还没连 hub 的 VPC。
-    互联类型由调用方指定：内置 peering / vpn / cn2_1124 / cloud_dedicated，
-    也可以是用户自定义文本（如 SD-WAN、MSTP、IPLC）；不指定时沿用旧规则：
-    同地域用对等连接，跨地域用专线。这只是快捷方式，不连 hub 的组网完全合法。"""
-    if kind is not None:
-        kind = str(kind).strip()
-        if not kind:
-            kind = None
-        elif len(kind) > 40:
-            return False, "互联类型不能超过 40 个字符"
-    conn = db()
-    try:
-        with WRITE_LOCK:
-            vpcs = [dict(r) for r in conn.execute("SELECT * FROM vpcs").fetchall()]
-            hubs = [v for v in vpcs if v["role"] == "hub"]
-            if not hubs:
-                return False, "还没有标记为 hub 的 VPC，先新增一个角色为「中心 HUB」的 VPC"
-            vmap = {v["id"]: v for v in vpcs}
-            if vpc_id:
-                try:
-                    vpc_id = int(vpc_id)
-                except (TypeError, ValueError):
-                    return False, "vpc_id 非法"
-                if vpc_id not in vmap:
-                    return False, "VPC 不存在"
-                targets = [vmap[vpc_id]]
-            else:
-                targets = [v for v in vpcs if v["role"] != "hub"]
-            hub_ids = {h["id"] for h in hubs}
-            existing = set()
-            for r in conn.execute("SELECT a_vpc_id,b_vpc_id FROM links").fetchall():
-                existing.add((r["a_vpc_id"], r["b_vpc_id"]))
-                existing.add((r["b_vpc_id"], r["a_vpc_id"]))
-            created, skipped = [], []
-            for v in targets:
-                if v["id"] in hub_ids:
-                    skipped.append([v["name"], "自己就是 hub"])
-                    continue
-                cand = [h for h in hubs if h["region"] == v["region"]] or hubs
-                hub = cand[0]
-                if (v["id"], hub["id"]) in existing:
-                    skipped.append([v["name"], "已经连到 " + hub["name"]])
-                    continue
-                ok, err = _link_guard(conn, v["id"], hub["id"])
-                if not ok:
-                    skipped.append([v["name"], err])
-                    continue
-                lk = kind or ("peering" if v["region"] == hub["region"] else "dedicated_line")
-                name = hub["name"] + "<->" + v["name"]
-                conn.execute(
-                    "INSERT INTO links(name,kind,a_vpc_id,b_vpc_id,bandwidth,status,notes)"
-                    " VALUES(?,?,?,?,?,?,?)",
-                    (name, lk, hub["id"], v["id"],
-                     "" if lk == "peering" else "1000M", "active", "自动补齐"))
-                existing.add((v["id"], hub["id"]))
-                existing.add((hub["id"], v["id"]))
-                created.append(name)
-            conn.commit()
-        return True, {"created": created, "skipped": skipped}
-    finally:
-        conn.close()
 
 
 def save_positions(items):
@@ -1245,13 +1535,14 @@ def analyze(vpcs, subnets, links=None, devices=None, routes=None):
     used_ip = {}
     for d in (devices or []):
         dname = "设备 " + str(d["name"])
+        is_cepe = bool(str(d.get("cepe") or "").strip())
         vpc = vmap.get(d.get("vpc_id"))
         if vpc is None:
             issues.append(dict(severity="error", code="DEVICE_NO_VPC", entity="device", ref=d["id"],
                                title=dname + " 没有所属 VPC",
                                detail="设备必须挂在一个存在的 VPC 下，否则它不属于任何一张网络"))
             continue
-        addr = _ip(d.get("ip")) if str(d.get("ip") or "").strip() else None
+        addr = (_ip_host if is_cepe else _ip)(d.get("ip")) if str(d.get("ip") or "").strip() else None
         if str(d.get("ip") or "").strip() and addr is None:
             issues.append(dict(severity="error", code="DEVICE_IP_BAD", entity="device", ref=d["id"],
                                title=dname + " 的管理 IP 非法", detail=str(d.get("ip"))))
@@ -1280,7 +1571,7 @@ def analyze(vpcs, subnets, links=None, devices=None, routes=None):
                                    title=dname + " 的 IP 不在所属子网内",
                                    detail=str(addr) + " 不属于 " + str(s["cidr"]) +
                                           "，这个地址在子网外根本无法通信"))
-        elif addr is not None:
+        elif addr is not None and not is_cepe:
             own_nets = vnets.get(d["vpc_id"]) or []
             if not any(_ip_in(addr, x) for x in own_nets):
                 issues.append(dict(severity="error", code="DEVICE_IP_OUT_OF_VPC", entity="device", ref=d["id"],
@@ -1347,20 +1638,20 @@ def csv_export(what):
     w = _SafeWriter(buf)
     vm = {v["id"]: v["name"] for v in data["vpcs"]}
     if what == "vpcs":
-        w.writerow(["name", "cidr", "region", "tenant", "env", "role", "transit", "cloud", "cloud_id",
-                    "status", "notes", "ext_cidr", "routing_domain"])
+        w.writerow(["名称", "主网段", "地域", "租户", "环境", "角色", "允许中转", "云厂商",
+                    "云上 VPC ID", "状态", "备注", "扩展网段", "路由域"])
         for v in data["vpcs"]:
             w.writerow([v["name"], v["cidr"], v["region"], v["tenant"], v["env"], v["role"],
                         1 if v.get("transit") else 0,
                         v["cloud"], v["cloud_id"], v["status"], v["notes"], v.get("ext_cidr", ""),
                         v.get("routing_domain", "")])
     elif what == "subnets":
-        w.writerow(["vpc", "name", "cidr", "az", "purpose", "notes"])
+        w.writerow(["VPC", "名称", "网段", "可用区", "用途", "备注"])
         for s in data["subnets"]:
             w.writerow([vm.get(s["vpc_id"], ""), s["name"], s["cidr"], s["az"], s["purpose"], s["notes"]])
     elif what == "routes":
         lm = {l["id"]: l for l in data["links"]}
-        w.writerow(["vpc", "dest_cidr", "link", "next_hop", "metric", "status", "notes"])
+        w.writerow(["VPC", "目的网段", "互联", "下一跳", "度量", "状态", "备注"])
         for rt in data["routes"]:
             l = lm.get(rt["link_id"]) or {}
             lname = (l.get("name") or "") if l else ""
@@ -1368,16 +1659,65 @@ def csv_export(what):
                         rt["metric"], rt["status"], rt["notes"]])
     elif what == "devices":
         sm = {s["id"]: s["name"] for s in data["subnets"]}
-        w.writerow(["name", "kind", "vpc", "subnet", "ip", "model", "status", "dx", "dy", "notes"])
+        w.writerow(["名称", "类型", "VPC", "子网", "IP", "型号", "状态", "横向偏移", "纵向偏移", "备注"])
         for d in data["devices"]:
             w.writerow([d["name"], d["kind"], vm.get(d["vpc_id"], ""), sm.get(d["subnet_id"], "") or "",
                         d["ip"], d["model"], d["status"], d["dx"], d["dy"], d["notes"]])
     else:
-        w.writerow(["name", "kind", "a", "b", "bandwidth", "status", "notes"])
+        cem = {}
+        for d in data["devices"]:
+            if d.get("link_id") and d.get("cepe"):
+                cem.setdefault(d["link_id"], {})[d["cepe"]] = d.get("ip", "")
+        w.writerow(["名称", "类型", "A 端 VPC", "B 端 VPC", "带宽", "状态", "备注",
+                    "A 端 CE 地址", "A 端 PE 地址", "B 端 CE 地址", "B 端 PE 地址"])
         for l in data["links"]:
+            cc = cem.get(l["id"], {})
             w.writerow([l["name"], l["kind"], vm.get(l["a_vpc_id"], ""), vm.get(l["b_vpc_id"], ""),
-                        l["bandwidth"], l["status"], l["notes"]])
+                        l["bandwidth"], l["status"], l["notes"],
+                        cc.get("a_ce", ""), cc.get("a_pe", ""), cc.get("b_ce", ""), cc.get("b_pe", "")])
     return "\ufeff" + buf.getvalue()
+
+
+def _sync_cepe_devices(conn, link_id, a_id, b_id, addrs):
+    """互联类型为 vpn / cn2_1124 / cloud_dedicated 时，为两端各自动建 CE、PE 两台 router 设备。
+    CE/PE 设备只挂 VPC、不挂子网；地址就是用户填的四个地址（合法 IPv4，可带 /掩码 如 192.0.2.250/30，不要求属于 VPC 网段）。"""
+    try:
+        a_id = int(a_id); b_id = int(b_id)
+    except (TypeError, ValueError):
+        pass
+    vmap = {r["id"]: r["name"] for r in conn.execute(
+        "SELECT id,name FROM vpcs WHERE id IN (?,?)", (a_id, b_id)).fetchall()}
+    lname = conn.execute("SELECT name FROM links WHERE id=?", (link_id,)).fetchone()["name"]
+    new_ids = []
+    for ck in CEPE_KEYS:
+        own_id = a_id if ck.startswith("a_") else b_id
+        peer_id = b_id if ck.startswith("a_") else a_id
+        nm = ("CE" if ck.endswith("ce") else "PE") + "-" + vmap.get(own_id, "?") + "-" + vmap.get(peer_id, "?")
+        old = conn.execute("SELECT id FROM devices WHERE link_id=? AND cepe=?", (link_id, ck)).fetchone()
+        if old:
+            conn.execute("UPDATE devices SET name=?, notes=?, ip=?, vpc_id=?, kind='router', subnet_id=NULL WHERE id=?",
+                         (nm, "互联「" + lname + "」的 " + CEPE_LABELS[ck] + " 地址（自动生成）", addrs[ck], own_id, old["id"]))
+        else:
+            cur = conn.execute(
+                "INSERT INTO devices(name,kind,vpc_id,subnet_id,ip,model,status,notes,dx,dy,link_id,cepe)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (nm, "router", own_id, None, addrs[ck], "", "active",
+                 "互联「" + lname + "」的 " + CEPE_LABELS[ck] + " 地址（自动生成）", 0, 0, link_id, ck))
+            new_ids.append(cur.lastrowid)
+    for nid in new_ids:
+        d = conn.execute("SELECT vpc_id FROM devices WHERE id=?", (nid,)).fetchone()
+        loose = conn.execute(
+            "SELECT id FROM devices WHERE vpc_id=? AND (subnet_id IS NULL OR subnet_id=0) ORDER BY id",
+            (d["vpc_id"],)).fetchall()
+        cnt = len(loose)
+        cols = 1 if cnt <= 1 else 2
+        rows = (cnt + 1) // 2
+        idx = [r["id"] for r in loose].index(nid)
+        hh = 34 + rows * 56 + 12
+        y0 = 34 + rows * 56 / 2 - hh / 2
+        dx = ((idx % cols) - ((cols - 1) / 2)) * 64
+        dy = y0 + (idx // cols - (rows - 1) / 2) * 56
+        conn.execute("UPDATE devices SET dx=?,dy=? WHERE id=?", (dx, dy, nid))
 
 
 def save_entity(entity, payload):
@@ -1546,6 +1886,26 @@ def save_entity(entity, payload):
                                   exclude_id=payload.get("id"))
             if not ok:
                 return False, err
+            oldrow = conn.execute("SELECT * FROM links WHERE id=?", (payload.get("id"),)).fetchone() if payload.get("id") else None
+            ekind = str(data.get("kind") if "kind" in data else (oldrow["kind"] if oldrow else "")).strip()
+            ea = data.get("a_vpc_id") if "a_vpc_id" in data else (oldrow["a_vpc_id"] if oldrow else None)
+            eb = data.get("b_vpc_id") if "b_vpc_id" in data else (oldrow["b_vpc_id"] if oldrow else None)
+            cepe_addrs = None
+            if ekind in CEPE_KINDS:
+                cepe_addrs = {}
+                for ck in CEPE_KEYS:
+                    cv = str(payload.get(ck) or "").strip()
+                    if not cv and oldrow is not None:
+                        ex = conn.execute("SELECT ip FROM devices WHERE link_id=? AND cepe=?",
+                                          (payload.get("id"), ck)).fetchone()
+                        if ex:
+                            cv = str(ex["ip"] or "").strip()
+                    if not cv:
+                        return False, CEPE_LABELS[ck] + " 地址必填：互联类型为 " + ekind + " 时必须填写 2 个 CE 地址和 2 个 PE 地址"
+                    norm = _cepe_ip(cv)
+                    if norm is None:
+                        return False, CEPE_LABELS[ck] + " 不是合法的 IPv4 地址: " + cv
+                    cepe_addrs[ck] = norm
         with WRITE_LOCK:
             rid = payload.get("id")
             if rid:
@@ -1561,6 +1921,11 @@ def save_entity(entity, payload):
                 cur = conn.execute("INSERT INTO " + table + "(" + cols + ") VALUES(" + ph + ")",
                                    list(data.values()))
                 new_id = cur.lastrowid
+            if entity == "link":
+                if cepe_addrs is not None:
+                    _sync_cepe_devices(conn, new_id, ea, eb, cepe_addrs)
+                else:
+                    conn.execute("DELETE FROM devices WHERE link_id=? AND cepe<>''", (new_id,))
             conn.commit()
         return True, new_id
     except sqlite3.IntegrityError as e:
@@ -1589,8 +1954,203 @@ IMPORT_ALIAS = {
     "transit": "transit", "allow_transit": "transit",
 }
 
+# 中文表头 → 内部字段名，和 IMPORT_ALIAS 一起组成识别表。
+# 模板和导出都用中文列名，但老英文表头的 CSV 仍然要能导进来，所以两边都认。
+IMPORT_ALIAS_CN = {
+    "名称": "name", "名字": "name", "主网段": "cidr", "网段": "cidr",
+    "地域": "region", "区域": "region", "租户": "tenant", "环境": "env",
+    "角色": "role", "允许中转": "transit", "中转": "transit",
+    "云厂商": "cloud", "云上vpcid": "cloud_id", "云上vpc": "cloud_id",
+    "备注": "notes", "说明": "notes", "扩展网段": "ext_cidr",
+    "路由域": "routing_domain", "可用区": "az", "用途": "purpose",
+    "类型": "kind", "设备类型": "kind", "型号": "model", "状态": "status",
+    "子网": "subnet", "子网名称": "subnet", "横向偏移": "dx", "纵向偏移": "dy",
+    "带宽": "bandwidth", "a端": "a", "b端": "b", "目的网段": "dest_cidr",
+    "下一跳": "next_hop", "度量": "metric", "互联": "link",
+}
 
-def import_csv(entity, text):
+
+def _hdr_key(s):
+    """表头归一化：去掉空格（含全角）、转小写，这样「云上 VPC ID」和「云上vpcid」都能认。"""
+    return str(s or "").strip().lower().replace(" ", "").replace("\u3000", "")
+
+
+_ALIAS_ALL = {}
+for _k, _v in list(IMPORT_ALIAS.items()) + list(IMPORT_ALIAS_CN.items()):
+    _ALIAS_ALL[_hdr_key(_k)] = _v
+
+
+# ── 导入模板 ────────────────────────────────────────────────────────────────
+# 模板列顺序。比 IMPORT_COLS 少 dx/dy 这种拓扑私有字段，人能直接填。
+TEMPLATE_HEADS = {
+    "vpc": ["名称", "主网段", "地域", "租户", "环境", "角色", "允许中转", "云厂商",
+            "云上 VPC ID", "备注", "扩展网段", "路由域"],
+    "subnet": ["VPC", "名称", "网段", "可用区", "用途", "备注"],
+    "device": ["名称", "类型", "VPC", "子网", "IP", "型号", "状态", "备注"],
+}
+
+# 示例行必须用 # 注释掉：导入器会跳过 # 开头的行。
+# 旧版弹窗把示例行预填进文本框，用户直接点「导入」会真的建出一个 biz-e-prod。
+TEMPLATE_DEMO = {
+    "vpc": "biz-e-prod,10.0.144.0/20,华东1,业务E,prod,spoke,0,aliyun,vpc-xxxxxx,新业务E生产,10.1.144.0/20,",
+    "subnet": "biz-e-prod,web,10.0.144.0/24,az1,应用层,",
+    "device": "sw-e-01,switch,biz-e-prod,web,10.0.144.10,S5560,active,接入交换机",
+}
+
+TEMPLATE_TIPS = {
+    "vpc": [
+        "一行一个 VPC。「名称」和「主网段」必填，主网段直接写边界网段，如 10.0.144.0/20。",
+        "「角色」填 hub 或 spoke（spoke 就是普通 VPC，不强制连 hub）；「环境」填 prod / test / dev。",
+        "「允许中转」填 1 表示允许作为中转；「扩展网段」可选，没有就留空。",
+        "「路由域」可选，留空为 default；不同域表示 NAT / VRF 隔离。",
+        "「云厂商」可填 aliyun / tencent / aws / huawei / idc；「云上 VPC ID」是云上 VPC 的实例 ID。",
+    ],
+    "subnet": [
+        "一行一个子网。「VPC」列填 VPC 的「名字」或「网段」，该 VPC 必须已经在台账里。",
+        "子网网段要落在所属 VPC 的主网段或扩展网段内，否则体检会报 SUBNET_OUT_OF_VPC。",
+        "「可用区」填 AZ，「用途」填 web / app / db / mgmt 之类，都是自由文本。",
+    ],
+    "device": [
+        "一行一台设备。「VPC」列填 VPC 名字或网段，该 VPC 必须已经有子网才能放设备。",
+        "「类型」只能是 firewall / router / switch / server（也认「防火墙/路由器/交换机/服务器」）。",
+        "「子网」填该 VPC 下的子网名，可以留空；IP 留空也能建，之后在界面上补。",
+        "「状态」填 active / standby / offline。",
+    ],
+}
+
+
+def template_csv(entity):
+    """生成某个实体的导入模板（CSV，带 UTF-8 BOM，Excel 双击打开不乱码）。"""
+    heads = TEMPLATE_HEADS.get(entity)
+    if not heads:
+        return None
+    buf = io.StringIO()
+    buf.write("# vpc-ipam 批量导入模板 · " + entity.upper() + "\n")
+    for tip in TEMPLATE_TIPS.get(entity, []):
+        buf.write("# " + tip + "\n")
+    buf.write("# 以 # 开头的行都是说明，导入时自动跳过。同名记录已存在时跳过，不覆盖。\n")
+    buf.write("# 填完直接存成 .xlsx 上传，或「另存为 CSV」上传，两种都认。\n")
+    buf.write(",".join(heads) + "\n")
+    buf.write("# " + TEMPLATE_DEMO.get(entity, "") + "\n")
+    return "\ufeff" + buf.getvalue()
+
+
+def decode_text_file(raw):
+    """把上传的字节解码成文本。
+
+    中文 Windows 上 Excel「另存为 CSV」默认是 GBK，用户多半不知道；
+    这里按 UTF-8(BOM) → UTF-8 → GB18030 依次试，免得导入进来一片乱码。
+    """
+    for enc in ("utf-8-sig", "utf-8", "gb18030"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", "replace")
+
+
+def _local(tag):
+    """去掉 XML 命名空间，只留标签名。"""
+    return tag.rsplit("}", 1)[-1]
+
+
+def xlsx_rows(raw):
+    """用标准库解析 .xlsx 的第一个工作表，返回 [[单元格文本, ...], ...]。
+
+    只实现导入需要的这一小块 OOXML（sharedStrings / inlineStr / 数字单元格）。
+    不引 openpyxl 是为了保住「零依赖、一个 python3 就能跑」这个卖点。
+    """
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        names = zf.namelist()
+        sheet_path = None
+        rid = ""
+        try:
+            wb = ET.fromstring(zf.read("xl/workbook.xml"))
+            for el in wb.iter():
+                if _local(el.tag) == "sheet":
+                    for k, v in el.attrib.items():
+                        if _local(k) == "id":
+                            rid = v
+                    break
+        except Exception:
+            rid = ""
+        rels = {}
+        if "xl/_rels/workbook.xml.rels" in names:
+            try:
+                rel_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+                for el in rel_root.iter():
+                    if _local(el.tag) == "Relationship":
+                        rels[el.attrib.get("Id", "")] = el.attrib.get("Target", "")
+            except Exception:
+                rels = {}
+        target = (rels.get(rid) or "").lstrip("/")
+        if target:
+            sheet_path = target if target.startswith("xl/") else "xl/" + target
+        if not sheet_path or sheet_path not in names:
+            cands = sorted(n for n in names
+                           if n.startswith("xl/worksheets/sheet") and n.endswith(".xml"))
+            sheet_path = cands[0] if cands else None
+        if not sheet_path:
+            raise ValueError("工作簿里没有工作表")
+
+        shared = []
+        if "xl/sharedStrings.xml" in names:
+            try:
+                root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+                for si in root.iter():
+                    if _local(si.tag) == "si":
+                        shared.append("".join(t.text or "" for t in si.iter()
+                                              if _local(t.tag) == "t"))
+            except Exception:
+                shared = []
+
+        sheet = ET.fromstring(zf.read(sheet_path))
+        rows = []
+        for row in sheet.iter():
+            if _local(row.tag) != "row":
+                continue
+            cells = {}
+            for c in row:
+                if _local(c.tag) != "c":
+                    continue
+                col = 0
+                for ch in c.attrib.get("r", ""):
+                    if ch.isalpha():
+                        col = col * 26 + (ord(ch.upper()) - 64)
+                    else:
+                        break
+                col = max(col, 1) - 1
+                t = c.attrib.get("t", "")
+                val = ""
+                if t == "inlineStr":
+                    val = "".join(x.text or "" for x in c.iter() if _local(x.tag) == "t")
+                else:
+                    for x in c:
+                        if _local(x.tag) == "v":
+                            val = x.text or ""
+                            break
+                    if t == "s" and val != "":
+                        try:
+                            val = shared[int(val)]
+                        except (ValueError, IndexError):
+                            val = ""
+                cells[col] = str(val).strip()
+            if not any(cells.values()):
+                continue
+            rows.append([cells.get(i, "") for i in range(max(cells) + 1)])
+        return rows
+
+
+def rows_to_csv(rows):
+    """把二维表写回 CSV 文本，好复用 import_csv 的表头识别和逐行校验。"""
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    for r in rows:
+        w.writerow(r)
+    return buf.getvalue()
+
+
+def import_csv(entity, text, dry_run=False):
     """按行导入；vpc / subnet 列用名字或网段引用已有记录。"""
     cols = IMPORT_COLS.get(entity)
     if not cols:
@@ -1610,10 +2170,17 @@ def import_csv(entity, text):
 
     head = None
     if parsed:
-        first = [c.strip().lower() for c in parsed[0][1]]
-        if first and first[0] in ("name", "vpc", "vpc_name"):
-            head = [IMPORT_ALIAS.get(c, "") for c in first]
-            parsed = parsed[1:]
+        # 表头不一定在第一行：用户在 Excel 模板顶上另加一行标题很常见，
+        # 所以在前 5 行里找第一列是 名称/名字/VPC/name 的那行当表头，它前面的一律当说明丢掉。
+        for hi in range(min(len(parsed), 5)):
+            first = parsed[hi][1]
+            mapped = [_ALIAS_ALL.get(_hdr_key(c), "") for c in first]
+            # 认表头的条件：至少两列能认出，且里面有「名称」或「VPC」列。
+            # 不要求第一列就是名称——用户可能在 Excel 里把列拖乱了顺序。
+            if sum(1 for m in mapped if m) >= 2 and ("name" in mapped or "vpc" in mapped):
+                head = mapped
+                parsed = parsed[hi + 1:]
+                break
 
     rows, errors = [], []
     for idx, parts in parsed:
@@ -1742,11 +2309,15 @@ def import_csv(entity, text):
                     inserted += 1
                 except sqlite3.IntegrityError as e:
                     errors.append({"line": line_no, "error": "约束冲突: " + str(e)})
-            conn.commit()
+            if dry_run:
+                # 预演：走完所有校验和插入，最后整体回滚，库一个字节都不变
+                conn.rollback()
+            else:
+                conn.commit()
     finally:
         conn.close()
     return {"ok": True, "inserted": inserted, "skipped": len(skipped),
-            "skipped_lines": skipped, "errors": errors}
+            "skipped_lines": skipped, "errors": errors, "dry_run": dry_run}
 
 
 def delete_entity(entity, rid):
@@ -1783,13 +2354,13 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _body(self):
+    def _body(self, limit=None):
         n = int(self.headers.get("Content-Length") or 0)
         if not n:
             return {}
         # 请求体上限：这是单机台账，正常提交都在几十 KB 量级，
         # 放开 Content-Length 会让一个 2GB 的 body 直接把内存吃光。
-        if n > MAX_BODY:
+        if n < 0 or n > (limit or MAX_BODY):
             return None
         try:
             return json.loads(self.rfile.read(n).decode("utf-8") or "{}")
@@ -1820,6 +2391,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(500, "缺少 web/index.html", "text/plain; charset=utf-8")
             with open(path, "rb") as f:
                 return self._send(200, f.read(), "text/html; charset=utf-8")
+        if u.path == "/export.js":
+            with open(os.path.join(WEB_DIR, "export.js"), "rb") as f:
+                return self._send(200, f.read(), "text/javascript; charset=utf-8")
         if u.path == "/api/data":
             return self._send(200, build_data())
         if u.path == "/api/export":
@@ -1829,6 +2403,16 @@ class Handler(BaseHTTPRequestHandler):
             fname = "vpc-ipam-" + what + "-" + datetime.now().strftime("%Y%m%d-%H%M") + ".csv"
             return self._send(200, csv_export(what), "text/csv; charset=utf-8",
                               {"Content-Disposition": 'attachment; filename="' + fname + '"'})
+        if u.path == "/api/template":
+            entity = (q.get("entity") or ["vpc"])[0]
+            text = template_csv(entity)
+            if text is None:
+                return self._send(400, {"ok": False, "error": "entity 只能是 vpc / subnet / device"})
+            # 两个文件名都给：老浏览器用 ASCII 那个，支持 RFC 5987 的用中文那个
+            disp = ("attachment; filename=\"vpc-ipam-import-template-" + entity +
+                    ".csv\"; filename*=UTF-8''" + quote("vpc-ipam-导入模板-" + entity + ".csv"))
+            return self._send(200, text, "text/csv; charset=utf-8",
+                              {"Content-Disposition": disp})
         return self._send(404, {"error": "not found"})
 
     def do_POST(self):
@@ -1836,9 +2420,12 @@ class Handler(BaseHTTPRequestHandler):
         if self._cross_site():
             return self._send(403, {"ok": False,
                                     "error": "拒绝跨站请求：本服务没有鉴权，只接受本机页面发起的写操作"})
-        body = self._body()
+        limit = MAX_EXPORT_BODY if u.path == "/api/topo/export" else MAX_BODY
+        body = self._body(limit)
         if body is None:
-            return self._send(413, {"ok": False, "error": "请求体过大（上限 " + str(MAX_BODY) + " 字节）"})
+            return self._send(413, {"ok": False, "error": "请求体过大（上限 " + str(limit) + " 字节）"})
+        if not isinstance(body, dict):
+            return self._send(400, {"ok": False, "error": "请求必须是对象"})
         if u.path == "/api/save":
             ok, res = save_entity(body.get("entity"), body.get("data") or {})
             if ok:
@@ -1850,10 +2437,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": True})
             return self._send(400, {"ok": False, "error": err})
         if u.path == "/api/autolink":
-            ok, res = auto_link(body.get("vpc_id"), body.get("kind"))
-            if ok:
-                return self._send(200, {"ok": True, "created": res["created"], "skipped": res["skipped"]})
-            return self._send(400, {"ok": False, "error": res})
+            return self._send(410, {"ok": False, "error": "「一键挂到 HUB」功能已移除"})
         if u.path == "/api/topo/save":
             ok, res = save_positions(body.get("positions"))
             if ok:
@@ -1881,6 +2465,18 @@ class Handler(BaseHTTPRequestHandler):
             if res.get("ok"):
                 return self._send(200, res)
             return self._send(400, res)
+        if u.path == "/api/ip":
+            res = ip_query(body.get("q") if "q" in body else body.get("ip") or body.get("target"))
+            if res.get("ok"):
+                return self._send(200, res)
+            return self._send(400, res)
+        if u.path == "/api/topo/export":
+            try:
+                payload, mime = topo_export(body)
+            except (ValueError, TypeError, KeyError, OverflowError):
+                return self._send(400, {"ok": False, "error": "拓扑格式或图元数据无效"})
+            filename = "topology." + body["format"]
+            return self._send(200, payload, mime, {"Content-Disposition": f'attachment; filename="{filename}"'})
         if u.path == "/api/import":
             entity = (body.get("entity") or "").strip()
             text = body.get("text") or ""
@@ -1888,7 +2484,37 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"ok": False, "error": "entity 只能是 vpc / subnet / device"})
             if not str(text).strip():
                 return self._send(400, {"ok": False, "error": "内容为空"})
-            return self._send(200, import_csv(entity, text))
+            return self._send(200, import_csv(entity, text, dry_run=bool(body.get("dry_run"))))
+        if u.path == "/api/import_file":
+            # 收上传的模板文件：.xlsx 用标准库解包，.csv/.txt 按编码猜。
+            # 一律只做「预演」并把解析出来的 CSV 文本回给前端，用户在界面上确认后再走 /api/import 真正写入。
+            entity = (body.get("entity") or "").strip()
+            if entity not in IMPORT_COLS:
+                return self._send(400, {"ok": False, "error": "entity 只能是 vpc / subnet / device"})
+            fname = str(body.get("filename") or "")
+            b64 = str(body.get("b64") or "")
+            if not b64:
+                return self._send(400, {"ok": False, "error": "没有收到文件内容"})
+            try:
+                raw = base64.b64decode(b64)
+            except Exception:
+                return self._send(400, {"ok": False, "error": "文件内容解码失败"})
+            low = fname.lower()
+            if low.endswith(".xls"):
+                return self._send(400, {"ok": False,
+                                        "error": "不支持老版 .xls，请在 Excel 里另存为 .xlsx 或 CSV 再上传"})
+            try:
+                if low.endswith(".xlsx") or low.endswith(".xlsm"):
+                    text = rows_to_csv(xlsx_rows(raw))
+                else:
+                    text = decode_text_file(raw)
+            except Exception as e:
+                return self._send(400, {"ok": False, "error": "解析文件失败: " + str(e)})
+            text = str(text).replace("\r\n", "\n")
+            if not text.strip():
+                return self._send(400, {"ok": False, "error": "文件里没有可导入的内容"})
+            return self._send(200, {"ok": True, "filename": fname, "text": text,
+                                    "preview": import_csv(entity, text, dry_run=True)})
         return self._send(404, {"error": "not found"})
 
 
@@ -1996,7 +2622,7 @@ def main():
             return 1
 
     try:
-        init_db()
+        init_db(demo=args.reset)
     except Exception as e:
         _fatal("数据库初始化失败：\n" + str(e) + "\n\n路径：" + DB_PATH)
         return 1

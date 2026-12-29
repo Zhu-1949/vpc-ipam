@@ -10,11 +10,10 @@
 
 [![Python](https://img.shields.io/badge/Python-3.8%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](./app.py)
-[![Lines](https://img.shields.io/badge/code-3.9k_lines-blue)](./app.py)
 [![License](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![Storage](https://img.shields.io/badge/storage-SQLite%20single--file-003B57?logo=sqlite&logoColor=white)](./app.py)
 [![Checks](https://img.shields.io/badge/health_checks-35-orange)](#体检项这是这个系统真正的价值)
-[![Release](https://img.shields.io/badge/release-v1.1.0-4a9eff)](https://github.com/Zhu-1949/vpc-ipam/releases/latest)
+[![Version](https://img.shields.io/badge/version-v1.2.0-4a9eff)](./CHANGELOG.md)
 
 [下载即用](#下载即用) · [它解决什么问题](#它解决什么问题) · [截图](#截图) · [体检项](#体检项这是这个系统真正的价值) · [HTTP 接口](#http-接口) · [和 NetBox 有什么不同](#和-netbox-有什么不同)
 
@@ -69,7 +68,7 @@ vpc-ipam 就是这三件事的最小实现：**地址空间 + 互联关系 + 静
 2. 双击。两个系统都会拦一次，因为没买代码签名证书：
    - Windows：「更多信息」→「仍要运行」
    - macOS：**右键点图标 → 打开 → 再点「打开」**（直接双击会被拦）
-3. 浏览器自动打开台账页面，开始录入
+3. 浏览器自动打开台账页面。首次启动时创建空库，不预填演示数据。
 
 macOS 如果右键打开仍被拦，终端执行一次即可：
 
@@ -96,12 +95,12 @@ cd vpc-ipam
 python3 app.py --port 8848
 ```
 
-打开 <http://127.0.0.1:8848>，点「体检」页确认是 0 错误 0 告警，然后开始录你自己的 VPC。
+打开 <http://127.0.0.1:8848>。首次启动会创建空库；再次启动沿用已有数据。
 
-想先看效果，加 `--reset` 灌一份演示数据（6 个 VPC / 10 个子网 / 7 条互联 / 35 条静态路由 / 5 台设备，开箱即 0 错误）：
+想先看效果，可用 `--reset` 创建演示库。**如果指定的数据库已存在，程序会先将它改名备份，再新建演示库。** 建议用独立的数据库路径试用：
 
 ```bash
-python3 app.py --port 8848 --reset
+VPC_IPAM_DB=demo.db python3 app.py --port 8848 --reset
 ```
 
 | 参数 | 说明 |
@@ -141,6 +140,7 @@ VPC_IPAM_DB=/data/vpc-ipam.db python3 app.py
 **互联关系**
 
 - 对等连接 / VPN / CN2-1124 / 云专网 / 自定义类型
+- VPN / CN2-1124 / 云专网 必填 4 个 CE/PE 地址（A 端 CE、A 端 PE、B 端 CE、B 端 PE），保存后自动在「设备」台账建 4 台 `kind=router` 的 CE/PE 设备（不占子网、随 VPC 移动）
 - 任意两端可连，**不要求一端是 hub**
 - 重复登记、同 VPC 自连后端硬拦
 - 跨路由域提示（NAT / VRF 隔离）
@@ -158,8 +158,11 @@ VPC_IPAM_DB=/data/vpc-ipam.db python3 app.py
 - 力导向布局 + 位置级硬分离（不重叠）
 - 无限画布、滚轮缩放、全屏、拖拽存档
 - 设备图标（防火墙 / 路由器 / 交换机 / 服务器）
+- 白天 / 夜间 / 跟随系统 三档主题（选择存 localStorage，默认跟随系统）
 - 路径检查：从某 VPC 到某 IP 逐跳走通并高亮
-- CSV 批量导入导出（带 BOM，Excel 不乱码）
+- IP 查询：输入 IP 地址，查询它在台账中的归属。
+- 拓扑导出：PNG / JPG 全图，或可编辑的 `.drawio` / `.vsdx` 简化图。
+- 模板化批量导入导出（下载模板 → Excel 填 → `.xlsx` 直传 → 预览确认 → 写入，CSV 带 BOM 不乱码）
 
 ---
 ## 体检项（这是这个系统真正的价值）
@@ -279,12 +282,10 @@ Region 块 = VPC 块 × 该 region 最大 VPC 数，向上取 2 的幂
 
 1. 按地址规划选一个不与现有子网冲突的 `/20`，比如 `10.0.64.0/20`；系统不自动分配网段。
 2. 回填工单，把这个网段写进 Terraform 的 `cidr_block`。
-3. 建完后回到「VPC 列表」→「+ 新增 VPC」，把云上的 VPC ID 填进「云 ID」。「所属资源池」默认上海4；要加新机房/资源池，点旁边的「＋新增」输入名称，保存后立刻选中。
-4. 如果要挂到 hub：在该行点「连到 HUB」，先选择互联类型——**对等连接 / VPN / CN2-1124 / 云专网**；选「其他」可以自己输入类型（如 SD-WAN、MSTP、IPLC）。连接自动建好；非对等连接的带宽预填 1000M。
+3. 建完后回到「VPC 列表」→「+ 新增 VPC」，把云上的 VPC ID 填进「云 ID」。首次使用请先创建资源池；要加新机房/资源池，点旁边的「＋新增」输入名称，保存后立刻选中。
+4. 需要互通时，按下文手工登记互联。
 
-   孤岛多了不用一个个点，工具栏「一键挂到 HUB」会先选类型，再把所有还没连 hub 的 VPC 一次补完。**不走 hub 就跳过这一步**，到「互联与拓扑」手工连。
-
-### 手工建互联（不走 hub 的直连）
+### 手工建互联（直连或经 HUB 组网）
 
 两个入口，效果一样：「互联与拓扑」→「+ 新增互联」，或「VPC 列表」某一行的「互连…」（A 端已预填）。
 
@@ -300,6 +301,8 @@ Region 块 = VPC 块 × 该 region 最大 VPC 数，向上取 2 的幂
 | ⓘ 不同路由域「x」/「y」，按 NAT/VRF 隔离处理… | 不重叠但跨域，灰字提示。仍可登记，保存后体检报 `LINK_CROSS_DOMAIN` |
 
 同 VPC 和重复登记这两条**后端也拦**（`_link_guard`），前端提示只是提前告知；子网重叠和跨路由域**只在体检里报，不拦保存**。**VPC 主网段/扩展网段重叠不拦、不提示、不告警**：那只是地址容器。
+
+选互联类型为 **VPN / CN2-1124 / 云专网** 时，弹窗会出现 4 个必填输入框：A 端 CE、A 端 PE、B 端 CE、B 端 PE（合法 IPv4 即可，可带 /掩码 如 192.0.2.250/30）。保存后系统自动在「设备」台账建 4 台 `kind=router` 的设备（名字 `CE-…` / `PE-…`，`devices.cepe` + `devices.link_id` 挂到这条互联，`subnet_id` 为空、不占子网），它们挂在各自 VPC 下并随 VPC 拖动；把互联类型改回对等连接时会自动删掉这 4 台。
 
 ### 静态路由：只手工登记，系统不规定条数
 
@@ -344,6 +347,17 @@ curl -s -X POST http://127.0.0.1:8848/api/topo/save \
 curl -s -X POST http://127.0.0.1:8848/api/topo/reset -d '{}'
 ```
 
+### 导出拓扑图
+
+在「互联与拓扑」页选择导出格式。导出配色跟随当前主题。
+
+- **PNG / JPG**：浏览器用 Canvas 绘制完整拓扑，包括当前视口之外的部分。适合直接插入文档。
+- **`.drawio` / `.vsdx`**：分别供 draw.io 和 Visio 继续编辑。两种格式都采用简化图形，细节与页面可能不同；需要保留画面细节时选 PNG。
+
+### IP 查询与路径检查
+
+想知道某个 IP 属于哪里，使用「IP 查询」，例如输入 `10.0.1.25`。脚本可向 `POST /api/ip` 提交 JSON 请求体 `{"q":"10.0.1.25"}`。想知道从指定 VPC 能否到达该地址，再做路径检查。
+
 ### 路径检查：从某个 VPC 去一个 IP / 网段
 
 「互联与拓扑」页顶部有一条路径检查栏：填目标 IP 或网段，选发起方 VPC，点「检查」。它回答的是**「按现在登记的路由，这个 VPC 能不能到那个地址，路上经过谁」**，不是实时探测。
@@ -375,34 +389,42 @@ curl -s -X POST http://127.0.0.1:8848/api/topo/reset -d '{}'
 拓扑图里 **VPC 是一块可以长大的区域，不是一个小圆点**。左边托盘有五个图标：防火墙 / 路由器 / 交换机 / 服务器 / VPC 区域。
 
 - **设备只挂在 VPC（可再指定子网）下，不是互联的端点。** 对等连接/VPN/CN2-1124/云专网永远建在两个 VPC 之间——云上就是这样，把设备画成连线端点看起来直观，但和真实资源对不上。
-- **没有子网的 VPC 不能加设备**（前后端都拦）。先把子网建出来，这样每台设备都有明确的网段归属。
+- **手工新增设备时，没有子网的 VPC 不能加设备**（前后端都拦）。先把子网建出来，这样每台设备都有明确的网段归属。
+- **VPN / CN2-1124 / 云专网 互联的 CE/PE 地址会生成自动设备。** 保存互联时系统按 4 个地址建 4 台 `kind=router` 设备：`devices.cepe` 取 `a_ce` / `a_pe` / `b_ce` / `b_pe`，`devices.link_id` 指向这条互联，`subnet_id` 为空。它们不参加 `DEVICE_NO_SUBNET` / `DEVICE_IP_OUT_OF_VPC` 体检（CE/PE 地址允许在 VPC 网段之外），位置在所属 VPC 的「未指定子网」框里，随 VPC 一起移动。
 - **一台设备只对应一个子网**（一对一）。要表达双归属/堆叠，就在同一 VPC 下建两台，或写进备注。
 - 区域大小是**按内部子网和设备算出来的**：子网按 CIDR 排序铺成网格（1 个一列，2–4 个两列，更多三列），设备行数决定子网框高度。
 - 设备位置存 `devices.dx/dy`，语义是**相对所属子网框中心的偏移**。
 
 ### 批量导入存量
 
-VPC / 子网 / 设备三个页面都有「批量导入」。CSV 首行是列名，`#` 开头是注释。**导入是逐行校验的**：错的行走错误列表（带行号），对的照常写入，不会因为一行坏数据整批失败。
+VPC / 子网 / 设备三个页面都有「批量导入」，走的是**下载模板 → 用 Excel 填 → 上传预览 → 确认写入**四步：
 
-**首行是列名时按列名取值**，所以列的顺序随意、多出来的列会被忽略——这意味着「导出 CSV」出来的文件可以直接原样导回去（`/api/export` 的 `vpcs` / `devices` 都带 `status`、`transit`、`dx`、`dy` 这些内部列，导入时按名字认，认不出的丢弃）。首行不是列名时按固定列序取值，兼容手写的老格式。
+1. **下载模板**：点「下载 CSV 模板」，拿到这个实体的模板（VPC / 子网 / 设备各一份，`GET /api/template?entity=vpc`）。模板里 `#` 开头的是说明行和示例行，示例不会入库。
+2. **用 Excel 填**：填完直接存成 `.xlsx` 上传；另存为 `.csv` 或 `.txt` 也行。`.xls` 老格式不支持，会提示你另存。
+3. **核对**：上传后系统只做**预演**（不写库），把解析出的文本填进下面的文本框，并告诉你「可写入 N 条，M 条同名会跳过，K 行有问题」。可以在这直接改，改完再点一次核对。
+4. **写入**：点「开始导入」才真正落库。
+
+不想下载模板也可以，把 CSV 直接粘进文本框——两个入口共用同一套解析。**导入是逐行校验的**：错的行走错误列表（带行号），对的照常写入，不会因为一行坏数据整批失败。
+
+**首行是表头时按表头取值**，所以列的顺序随意、多出来的列会被忽略——这意味着「导出 CSV」出来的文件可以直接原样导回去。导出比模板多几列内部字段（`状态`、`允许中转`、`横向偏移` / `纵向偏移`），导入时按列名认，认不出的丢弃。表头在**前 5 行内**都能认出来，你在 Excel 顶上多写一行标题也不影响；表头被拖乱了顺序也认（只要还认得出「名称」或「VPC」列）。中英文表头都认，以前的英文 CSV 照样能导。完全没有表头时按固定列序取值，兼容手写的老格式。
 
 ```csv
-name,cidr,region,tenant,env,role,transit,cloud,cloud_id,notes,ext_cidr,routing_domain
+名称,主网段,地域,租户,环境,角色,允许中转,云厂商,云上 VPC ID,备注,扩展网段,路由域
 biz-e-prod,10.0.144.0/20,华东1,业务E,prod,spoke,0,aliyun,vpc-xxxx,新业务E生产,10.1.144.0/20,default
 ```
 
 ```csv
-name,kind,vpc,subnet,ip,model,status,notes
+名称,类型,VPC,子网,IP,型号,状态,备注
 fw-hub-01,firewall,sec-hub-01,untrust,10.0.0.10,PA-5220,active,互联网边界
 ```
 
-- `kind` 取值：`firewall` / `router` / `switch` / `server`（也认 `防火墙`/`路由器`/`交换机`/`服务器`）。
-- `transit` 填 `1` 表示允许作为中转（就是界面上那个「允许作为中转」勾选框）。
+- 「类型」取值：`firewall` / `router` / `switch` / `server`（也认 `防火墙`/`路由器`/`交换机`/`服务器`）。
+- 「允许中转」填 `1` 表示允许作为中转（就是界面上那个「允许作为中转」勾选框）。
 - **导入只增不改**：已存在就跳过（响应里的 `skipped`），不会覆盖你现有数据。查重键：VPC 看名字，子网看「VPC + 名字 + 网段」（同一 VPC 下允许同名甚至空名的多条子网），设备看「VPC + 名字」。想改就回界面上改，或走 `/api/save`。
 - 子网名可以为空（真实台账里常见「这个 VPC 下只有一个没起名的 /24」），导出时留空列、导入时原样保留；设备名不能为空。
 - 字段里带逗号时用双引号包起来（`"业务,A"`），导出时自动加引号。
 
-导出带 UTF-8 BOM，Excel 打开中文不乱码。
+导出和模板**都用中文表头**，导出带 UTF-8 BOM，Excel 打开中文不乱码。
 
 ---
 ## HTTP 接口
@@ -412,19 +434,21 @@ fw-hub-01,firewall,sec-hub-01,untrust,10.0.0.10,PA-5220,active,互联网边界
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/data` | 全量数据 + `issues` + `stats` |
-| GET | `/api/export?what=<type>` | 导出 CSV，`type` 取 `vpcs` / `subnets` / `links` / `devices` / `routes` |
+| GET | `/api/export?what=<type>` | 导出 CSV（中文表头、带 BOM，导出的文件可直接导回），`type` 取 `vpcs` / `subnets` / `links` / `devices` / `routes` |
 | POST | `/api/save` | `{"entity":"vpc","data":{...}}`，带 `id` 是改，不带是新增；`entity` 取 `vpc` / `subnet` / `res_pool` / `link` / `device` / `route` |
 | POST | `/api/delete` | `{"entity":"vpc","id":7}` |
-| POST | `/api/import` | `{"entity":"vpc","text":"csv 内容"}`，返回 `inserted` / `skipped` / `errors` |
-| POST | `/api/autolink` | `{"vpc_id":7,"kind":"peering"}` 把指定 VPC 连到 hub；传 `{}` 把所有还没连 hub 的 VPC 都连上（不是只补孤岛）；`kind` 省略时同地域用 `peering`、跨地域用 `dedicated_line` 1000M |
+| GET | `/api/template?entity=<type>` | 下载该实体的导入模板（`type` 取 `vpc` / `subnet` / `device`），返回带说明行的 CSV |
+| POST | `/api/import_file` | `{"entity":"vpc","filename":"x.xlsx","b64":"..."}`，解析 `.xlsx` / `.csv` / `.txt` 并**只预演**，返回 `preview` 与解析后的 `text`，不落库 |
+| POST | `/api/import` | `{"entity":"vpc","text":"csv 内容"}`，返回 `inserted` / `skipped` / `errors`；带 `"dry_run":true` 时只预演不写入 |
+| POST | `/api/ip` | `{"q":"10.0.1.25"}`，查询 IP 在台账中的归属 |
 | POST | `/api/topo/save` | `{"positions":[{"vpc_id":1,"x":300,"y":200}]}`，整图坐标覆盖写 |
 | POST | `/api/topo/reset` | 清空所有手工坐标 |
 | POST | `/api/path` | `{"src_vpc_id":1,"target":"10.0.1.25"}`，只读路径检查 |
 | POST | `/api/meta` | `{"key":"dev_subnet_coords","value":"1"}` |
 
-> `/api/autolink` 是**可选**的快捷方式。它不参与任何校验，不调用它系统一样正常——普通 VPC 之间直接互联完全合法。
+> 建互联**不会自动生成路由**。`/api/save` 的 `entity=route` 是唯一写路由的入口。
 >
-> 建互联（包括 autolink）**都不会自动生成路由**。`/api/save` 的 `entity=route` 是唯一写路由的入口。
+> `entity=link` 的 data 在 `kind` 为 `vpn` / `cn2_1124` / `cloud_dedicated` 时，还要带 `a_ce` / `a_pe` / `b_ce` / `b_pe` 四个地址字段；保存后会自动建 4 台 CE/PE 设备。
 
 ### CI 里怎么用
 
@@ -510,16 +534,18 @@ topo_pos(vpc_id, x, y)
   └─ vpc_id → vpcs.id ON DELETE CASCADE；存的是整张图所有 VPC 的坐标，
      每次拖动松手一次性整体提交（不是只存被拖的那个）
 
-devices(id, name, kind, vpc_id, subnet_id, ip, model, status, notes, dx, dy)
+devices(id, name, kind, vpc_id, subnet_id, ip, model, status, notes, dx, dy, link_id, cepe)
   ├─ vpc_id → vpcs.id ON DELETE CASCADE
   ├─ subnet_id → subnets.id ON DELETE SET NULL
+  ├─ link_id → links.id ON DELETE CASCADE（仅自动生成的 CE/PE 设备有；普通设备为空）
+  ├─ cepe → ''（普通设备）/ a_ce / a_pe / b_ce / b_pe（自动生成的 CE/PE 设备）
   └─ dx, dy 相对所属子网框中心的偏移
 
 meta(k, v)
   └─ 单行键值对，目前只有 dev_subnet_coords=1
 ```
 
-`links.kind` 取值：`peering`（对等连接）/ `vpn` / `cn2_1124` / `cloud_dedicated`（云专网）/ `dedicated_line`（专线）/ `cen`（云企业网），也支持自定义文本（如 `SD-WAN`）。资源池只有 `name` 和 `notes`，是平铺标签而不是树，所以没有 `kind` / `parent_id` 字段。
+`links.kind` 取值：`peering`（对等连接）/ `vpn` / `cn2_1124` / `cloud_dedicated`（云专网）/ `dedicated_line`（专线）/ `cen`（云企业网），也支持自定义文本（如 `SD-WAN`）。`links` 表没有单独的 CE/PE 字段：四个 CE/PE 地址存成 4 台 `devices`（见上 `devices.cepe` / `devices.link_id`），由互联保存时自动维护。资源池只有 `name` 和 `notes`，是平铺标签而不是树，所以没有 `kind` / `parent_id` 字段。
 
 **写入约束**（后端强制，绕过界面直接打 API 也拦）：
 
@@ -528,8 +554,9 @@ meta(k, v)
 3. 主网段必填且格式合法；扩展网段可选，填了必须格式合法且不与主网段重叠。
 4. 子网必须归属一个存在的 VPC，网段格式合法；设备必须归属 VPC，且该 VPC 已有子网。
 5. 同一 VPC、同一目的网段只允许一条路由；目的网段不能是本 VPC 自己的网段；选了下一跳互联时该互联必须真的连接这个 VPC；不选互联就必须填下一跳地址；`metric` 必须是整数。
+6. 互联类型为 `vpn` / `cn2_1124` / `cloud_dedicated`（云专网）时，`a_ce` / `a_pe` / `b_ce` / `b_pe` 四个地址必填，且必须都是合法 IPv4，允许带 /掩码 写法（如 192.0.2.250/30）；不要求在 VPC 网段内。
 
-**只体检、不拦写入的**（允许存进去，但在「体检」页报出来）：设备 IP 格式、设备 IP 是否落在所属子网/所属 VPC、路由环路、去回程不对称等。设计上是有意为之——台账要能记录「我知道这里有问题，正在修」的中间状态，而不是逼你先把数据填对才能保存。
+**只体检、不拦写入的**（允许存进去，但在「体检」页报出来）：设备 IP 格式、设备 IP 是否落在所属子网/所属 VPC、路由环路、去回程不对称等。设计上是有意为之——台账要能记录「我知道这里有问题，正在修」的中间状态，而不是逼你先把数据填对才能保存。（自动生成的 CE/PE 设备跳过设备 IP 类体检。）
 
 **既不拦也不查的**：设备的 `kind` 只影响拓扑图标，在界面或 API 里填 `firewall`/`router`/`switch`/`server` 之外的任意字符串都能存进去，界面上按默认图标画。（例外：**CSV 批量导入**会校验这个字段，只认这四个值，还接受「防火墙/路由器/交换机/服务器」四种中文写法，其余整行报错跳过。）
 
@@ -539,9 +566,9 @@ meta(k, v)
 
 ```
 vpc-ipam/
-├── app.py                          # 后端，约 2030 行，纯标准库
+├── app.py                          # 后端，纯标准库
 ├── web/
-│   └── index.html                  # 前端，单文件 SPA（约 1913 行），无构建步骤
+│   └── index.html                  # 前端，单文件 SPA，无构建步骤
 ├── vpc-ipam.spec                   # PyInstaller 打包配置（mac 出 .app / win 出 .exe）
 ├── build/
 │   └── icon/                       # 应用图标（.icns / .ico 由 icon-1024.png 生成）

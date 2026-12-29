@@ -6,7 +6,18 @@
 <title>VPC 网络台账 · 地址与互联拓扑</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
-:root{--bg:#0f1216;--panel:#171c23;--panel2:#1e252e;--line:#2a333e;--text:#e6edf3;--dim:#8b98a8;--accent:#4a9eff;--ok:#3fb950;--warn:#d29922;--err:#f85149;--hub:#a371f7}
+:root{--bg:#0f1216;--panel:#171c23;--panel2:#1e252e;--line:#2a333e;--text:#e6edf3;--dim:#8b98a8;--accent:#4a9eff;--ok:#3fb950;--warn:#d29922;--err:#f85149;--hub:#a371f7;--bg2:#0d1117;--bg3:#0f141b;--panel3:#161b22;--line2:#30363d;--line3:#21262d;--text2:#c9d1d9;--muted:#8b98a5;--pink:#f778ba;--cyan:#39c5cf;--sky:#39d2ff;--okline:#238636;--warnline:#9e6a03;--errline:#da3633;--errline2:#a32a2a;--firewall:#f0883e;--gridtext:#4c5866;--gridline:#2b3542;--sublabel:#93a1b1;--loose:#6b5324;--cidrtext:#66727f;--picking:#161022;--palhover:#111a26}
+html[data-theme="light"]{color-scheme:light;--bg:#f2f5f9;--panel:#ffffff;--panel2:#eef2f8;--line:#d4dce6;--text:#1b2430;--dim:#5b6a7d;--accent:#1f6feb;--ok:#1a7f37;--warn:#9a6700;--err:#cf222e;--hub:#8250df;--bg2:#f8fafc;--bg3:#f7f9fd;--panel3:#f4f7fb;--line2:#cbd5e1;--line3:#e2e8f0;--text2:#2b3648;--muted:#5b6a7d;--pink:#a03b78;--cyan:#0e7c84;--sky:#0b6ea8;--okline:#8bc49a;--warnline:#d0a12f;--errline:#e08a85;--errline2:#b33a3a;--firewall:#c96a09;--gridtext:#94a3b8;--gridline:#cbd5e1;--sublabel:#64748b;--loose:#a16207;--cidrtext:#7d8b9e;--picking:#efe7ff;--palhover:#e7f0ff}
+html[data-theme="light"] .topo-bar{background:rgba(255,255,255,.86)}
+html[data-theme="light"] .pal-item{color:var(--text2)}
+html[data-theme="light"] .rn-in{color:var(--text)}
+html[data-theme="light"] .toast{box-shadow:0 6px 20px rgba(15,23,42,.15)}
+html[data-theme="light"] .rtmenu{box-shadow:0 10px 28px rgba(15,23,42,.2)}
+html[data-theme="dark"]{color-scheme:dark}
+.theme-sw{display:flex;gap:3px;margin-left:4px}
+.theme-sw button{background:transparent;border:1px solid var(--line);color:var(--dim);padding:4px 9px;border-radius:6px;cursor:pointer;font-size:12px;font-family:inherit}
+.theme-sw button:hover{color:var(--text);border-color:var(--accent)}
+.theme-sw button.on{background:var(--accent);border-color:var(--accent);color:#fff}
 body{background:var(--bg);color:var(--text);font:14px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;padding:0 0 60px}
 header{background:var(--panel);border-bottom:1px solid var(--line);padding:16px 24px;position:sticky;top:0;z-index:50}
 .hrow{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
@@ -40,14 +51,12 @@ tr:hover td{background:rgba(74,158,255,.05)}
 .tag.dedicated_line{color:var(--hub);border-color:rgba(163,113,247,.5);background:rgba(163,113,247,.12)}
 .tag.cen{color:var(--ok);border-color:rgba(63,185,80,.45);background:rgba(63,185,80,.1)}
 .tag.vpn{color:var(--warn);border-color:rgba(210,153,34,.45);background:rgba(210,153,34,.1)}
-.tag.cn2_1124{color:#f778ba;border-color:rgba(247,120,186,.45);background:rgba(247,120,186,.1)}
-.tag.cloud_dedicated{color:#39c5cf;border-color:rgba(57,197,207,.45);background:rgba(57,197,207,.1)}
+.tag.cn2_1124{color:var(--pink);border-color:rgba(247,120,186,.45);background:rgba(247,120,186,.1)}
+.tag.cloud_dedicated{color:var(--cyan);border-color:rgba(57,197,207,.45);background:rgba(57,197,207,.1)}
 .tag.other{color:var(--dim);border-color:var(--line);background:var(--panel2)}
 button.act{background:var(--panel2);border:1px solid var(--line);color:var(--dim);padding:3px 9px;border-radius:5px;cursor:pointer;font-size:12px;font-family:inherit;margin-right:4px}
 button.act:hover{color:var(--text);border-color:var(--accent)}
 button.act.del:hover{color:var(--err);border-color:var(--err)}
-button.act.lnk{color:var(--hub);border-color:rgba(163,113,247,.4)}
-button.act.lnk:hover{color:#fff;border-color:var(--hub);background:rgba(163,113,247,.2)}
 button.primary{background:var(--accent);border:none;color:#fff;padding:8px 16px;border-radius:7px;cursor:pointer;font-size:13px;font-weight:500;font-family:inherit}
 button.primary:hover{filter:brightness(1.1)}
 button.ghost{background:transparent;border:1px solid var(--line);color:var(--dim);padding:8px 16px;border-radius:7px;cursor:pointer;font-size:13px;font-family:inherit}
@@ -96,11 +105,11 @@ svg{display:block;width:100%;height:auto;max-width:none;margin:0 auto}
 @media(max-width:900px){.grid2{grid-template-columns:1fr}.stats{gap:12px}.stat b{font-size:16px}}
 .topo-row{display:flex;gap:14px;align-items:flex-start}
 .palette{flex:0 0 100px;display:flex;flex-direction:column;gap:8px;position:sticky;top:8px}
-.pal-hint{font-size:11px;color:#8b98a8;line-height:1.4}
-.pal-item{display:flex;flex-direction:column;align-items:center;gap:4px;padding:9px 4px;border:1px dashed #30363d;border-radius:10px;background:#0d1117;cursor:grab;font-size:11px;color:#c9d1d9;user-select:none}
-.pal-item:hover{border-color:#4a9eff;background:#111a26}
-.pal-item.picking{border-color:#a371f7;background:#161022}
-.topo-stage{flex:1;min-width:0;display:flex;flex-direction:column;position:relative;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:#0d1117}
+.pal-hint{font-size:11px;color:var(--dim);line-height:1.4}
+.pal-item{display:flex;flex-direction:column;align-items:center;gap:4px;padding:9px 4px;border:1px dashed var(--line2);border-radius:10px;background:var(--bg2);cursor:grab;font-size:11px;color:var(--text2);user-select:none}
+.pal-item:hover{border-color:var(--accent);background:var(--palhover)}
+.pal-item.picking{border-color:var(--hub);background:var(--picking)}
+.topo-stage{flex:1;min-width:0;display:flex;flex-direction:column;position:relative;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--bg2)}
 .topo-stage svg{width:100%;height:auto;display:block;border-radius:0;flex:1 1 auto;min-height:0}
 .topo-stage.fs{position:fixed;inset:0;z-index:9000;border:0;border-radius:0}
 .topo-stage.fs svg{height:100%}
@@ -112,78 +121,87 @@ body.fs-lock{overflow:hidden}
 #topo g.drag{opacity:.72}
 #topo g.rtbtn{cursor:pointer}
 #topo g.rtbtn:hover rect{filter:brightness(1.5)}
-.rtmenu{position:fixed;z-index:12000;min-width:150px;background:#161b22;border:1px solid #30363d;border-radius:8px;box-shadow:0 10px 28px rgba(0,0,0,.55);padding:4px;font-size:12px}
-.rtmenu .rtm-h{padding:6px 9px 7px;color:#8b98a8;font-size:11px;border-bottom:1px solid #21262d;margin-bottom:4px;display:flex;justify-content:space-between;gap:10px}
-.rtmenu .rtm-h b{color:#e6edf3;font-weight:600}
-.rtmenu .rtm-i{display:flex;align-items:center;justify-content:space-between;width:100%;background:none;border:0;color:#e6edf3;text-align:left;padding:7px 9px;border-radius:5px;cursor:pointer;font-size:12px}
-.rtmenu .rtm-i:hover{background:#21262d}
-.rtmenu .rtm-n{font-size:10px;color:#8b98a8;border:1px solid #30363d;border-radius:9px;padding:0 6px;line-height:16px}
-.path-panel{border:1px solid var(--line);border-radius:10px;background:#0d1117;padding:10px 12px;margin:0 0 12px}
+.rtmenu{position:fixed;z-index:12000;min-width:150px;background:var(--panel3);border:1px solid var(--line2);border-radius:8px;box-shadow:0 10px 28px rgba(0,0,0,.55);padding:4px;font-size:12px}
+.rtmenu .rtm-h{padding:6px 9px 7px;color:var(--dim);font-size:11px;border-bottom:1px solid var(--line3);margin-bottom:4px;display:flex;justify-content:space-between;gap:10px}
+.rtmenu .rtm-h b{color:var(--text);font-weight:600}
+.rtmenu .rtm-i{display:flex;align-items:center;justify-content:space-between;width:100%;background:none;border:0;color:var(--text);text-align:left;padding:7px 9px;border-radius:5px;cursor:pointer;font-size:12px}
+.rtmenu .rtm-i:hover{background:var(--line3)}
+.rtmenu .rtm-n{font-size:10px;color:var(--dim);border:1px solid var(--line2);border-radius:9px;padding:0 6px;line-height:16px}
+.path-panel{border:1px solid var(--line);border-radius:10px;background:var(--bg2);padding:10px 12px;margin:0 0 12px}
 .path-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.path-kicker{font-size:12px;font-weight:600;color:#c9d1d9;letter-spacing:.02em}
+.path-kicker{font-size:12px;font-weight:600;color:var(--text2);letter-spacing:.02em}
 .path-row input{flex:1 1 280px;min-width:190px;max-width:430px;background:var(--bg);border:1px solid var(--line);color:var(--text);border-radius:6px;padding:7px 9px;font-size:12.5px;font-family:ui-monospace,Menlo,monospace}
 .path-row input:focus{outline:none;border-color:var(--accent)}
 .path-row select{max-width:260px;padding:7px 9px;font-size:12.5px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--text)}
 .path-row button{padding:6px 12px;font-size:12px}
-.path-hint{font-size:11px;color:#8b98a8;line-height:1.5}
-.path-result{display:none;margin-top:9px;border:1px solid var(--line);border-radius:8px;background:#0f141b;padding:9px 11px;font-size:12px;line-height:1.65;max-height:220px;overflow:auto}
+.path-hint{font-size:11px;color:var(--dim);line-height:1.5}
+.path-result{display:none;margin-top:9px;border:1px solid var(--line);border-radius:8px;background:var(--bg3);padding:9px 11px;font-size:12px;line-height:1.65;max-height:220px;overflow:auto}
 .path-result.on{display:block}
 .path-result.ok{border-color:rgba(63,185,80,.55);background:rgba(63,185,80,.06)}
 .path-result.warn{border-color:rgba(210,153,34,.55);background:rgba(210,153,34,.06)}
 .path-result.err{border-color:rgba(248,81,73,.55);background:rgba(248,81,73,.06)}
-.path-result.muted{border-color:#30363d;background:#0f141b}
+.path-result.muted{border-color:var(--line2);background:var(--bg3)}
 .pr-main{display:flex;align-items:flex-start;gap:8px;line-height:1.55}
-.pr-badge{flex:0 0 auto;border-radius:10px;padding:1px 8px;font-size:10.5px;font-weight:600;border:1px solid #30363d;color:#c9d1d9}
-.path-result.ok .pr-badge{border-color:rgba(63,185,80,.7);color:#3fb950}
-.path-result.warn .pr-badge{border-color:rgba(210,153,34,.7);color:#d29922}
-.path-result.err .pr-badge{border-color:rgba(248,81,73,.7);color:#f85149}
-.pr-target{color:#8b98a8;font-size:11px;margin-top:4px}
-.pr-target b{color:#c9d1d9;font-weight:500}
+.pr-badge{flex:0 0 auto;border-radius:10px;padding:1px 8px;font-size:10.5px;font-weight:600;border:1px solid var(--line2);color:var(--text2)}
+.path-result.ok .pr-badge{border-color:rgba(63,185,80,.7);color:var(--ok)}
+.path-result.warn .pr-badge{border-color:rgba(210,153,34,.7);color:var(--warn)}
+.path-result.err .pr-badge{border-color:rgba(248,81,73,.7);color:var(--err)}
+.pr-target{color:var(--dim);font-size:11px;margin-top:4px}
+.pr-target b{color:var(--text2);font-weight:500}
 .pr-details{margin-top:6px}
-.pr-details summary{cursor:pointer;color:#4a9eff;font-size:11.5px;user-select:none}
+.pr-details summary{cursor:pointer;color:var(--accent);font-size:11.5px;user-select:none}
 .pr-table{width:100%;border-collapse:collapse;margin-top:6px;font-size:11px}
-.pr-table th,.pr-table td{border-bottom:1px solid #21262d;padding:4px 6px;text-align:left;vertical-align:top}
-.pr-table th{color:#8b98a8;font-weight:500;white-space:nowrap}
+.pr-table th,.pr-table td{border-bottom:1px solid var(--line3);padding:4px 6px;text-align:left;vertical-align:top}
+.pr-table th{color:var(--dim);font-weight:500;white-space:nowrap}
 .pr-table td.mono{font-family:ui-monospace,Menlo,monospace;white-space:nowrap}
-.pr-sub{color:#c9d1d9;font-size:11.5px;margin-top:8px;font-weight:600}
-.pr-list{margin:3px 0 0 16px;padding:0;color:#8b98a8;font-size:11px}
+.pr-sub{color:var(--text2);font-size:11.5px;margin-top:8px;font-weight:600}
+.pr-list{margin:3px 0 0 16px;padding:0;color:var(--dim);font-size:11px}
 .pr-list li{margin:1px 0}
-.pr-wait{color:#8b98a8}
-.pr-bad{color:#f85149}
-.pr-tag{display:inline-block;border:1px solid #30363d;border-radius:8px;padding:0 6px;font-size:10px;color:#8b98a8;margin-right:6px}
-#topo line.path-fwd{stroke:#39d2ff!important;stroke-width:4;opacity:1;filter:drop-shadow(0 0 4px rgba(57,210,255,.7))}
-#topo line.path-rev{stroke:#3fb950!important;stroke-width:3.5;opacity:1;stroke-dasharray:7 4;filter:drop-shadow(0 0 4px rgba(63,185,80,.65))}
-#topo line.path-both{stroke:#39d2ff!important;stroke-width:5;opacity:1;filter:drop-shadow(0 0 5px rgba(63,185,80,.8))}
-#topo line.path-both-rev{stroke:#3fb950!important;stroke-width:2.2;opacity:1;stroke-dasharray:7 5;pointer-events:none}
-#topo g.tnd.path-fwd-vpc>rect:first-child{stroke:#39d2ff;stroke-width:2.2}
-#topo g.tnd.path-rev-vpc>rect:first-child{stroke:#3fb950;stroke-width:2.2}
-#topo g.tnd.path-src>rect:first-child{stroke:#39d2ff;stroke-width:2.8}
-#topo g.tnd.path-dst>rect:first-child{stroke:#3fb950;stroke-width:2.8}
+.pr-wait{color:var(--dim)}
+.pr-bad{color:var(--err)}
+.pr-tag{display:inline-block;border:1px solid var(--line2);border-radius:8px;padding:0 6px;font-size:10px;color:var(--dim);margin-right:6px}
+#topo line.path-fwd{stroke:var(--sky)!important;stroke-width:4;opacity:1;filter:drop-shadow(0 0 4px rgba(57,210,255,.7))}
+#topo line.path-rev{stroke:var(--ok)!important;stroke-width:3.5;opacity:1;stroke-dasharray:7 4;filter:drop-shadow(0 0 4px rgba(63,185,80,.65))}
+#topo line.path-both{stroke:var(--sky)!important;stroke-width:5;opacity:1;filter:drop-shadow(0 0 5px rgba(63,185,80,.8))}
+#topo line.path-both-rev{stroke:var(--ok)!important;stroke-width:2.2;opacity:1;stroke-dasharray:7 5;pointer-events:none}
+#topo g.tnd.path-fwd-vpc>rect:first-child{stroke:var(--sky);stroke-width:2.2}
+#topo g.tnd.path-rev-vpc>rect:first-child{stroke:var(--ok);stroke-width:2.2}
+#topo g.tnd.path-src>rect:first-child{stroke:var(--sky);stroke-width:2.8}
+#topo g.tnd.path-dst>rect:first-child{stroke:var(--ok);stroke-width:2.8}
 @media(max-width:900px){.topo-row{flex-direction:column}.palette{flex:0 0 auto;flex-direction:row;flex-wrap:wrap;position:static}.pal-item{flex:1 1 72px}}
 #topo g.tnd .zn{cursor:text}
 #topo g.dev .dn{cursor:text}
-.rn-in{width:100%;box-sizing:border-box;font:600 11px/18px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#e6edf3;background:#161b22;border:1px solid #4a9eff;border-radius:4px;padding:0 4px;outline:none;height:20px}
+.rn-in{width:100%;box-sizing:border-box;font:600 11px/18px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:var(--text);background:var(--panel3);border:1px solid var(--accent);border-radius:4px;padding:0 4px;outline:none;height:20px}
 #toastbox{position:fixed;right:18px;bottom:18px;display:flex;flex-direction:column;gap:8px;z-index:9999;max-width:420px}
-.toast{font-size:12px;line-height:1.55;padding:9px 12px;border-radius:8px;background:#161b22;border:1px solid #30363d;color:#c9d1d9;box-shadow:0 6px 20px rgba(0,0,0,.45);transition:opacity .25s,transform .25s}
-.toast.ok{border-color:#238636;color:#3fb950}
-.toast.warn{border-color:#9e6a03;color:#d29922}
-.toast.err{border-color:#a32a2a;color:#f85149}
+.toast{font-size:12px;line-height:1.55;padding:9px 12px;border-radius:8px;background:var(--panel3);border:1px solid var(--line2);color:var(--text2);box-shadow:0 6px 20px rgba(0,0,0,.45);transition:opacity .25s,transform .25s}
+.toast.ok{border-color:var(--okline);color:var(--ok)}
+.toast.warn{border-color:var(--warnline);color:var(--warn)}
+.toast.err{border-color:var(--errline2);color:var(--err)}
 .toast.out{opacity:0;transform:translateY(6px)}
 </style>
+<script>
+(function(){try{var t=localStorage.getItem("vpc_theme")||"auto";var m=window.matchMedia&&window.matchMedia("(prefers-color-scheme: light)");var r=t==="light"?"light":(t==="dark"?"dark":((m&&m.matches)?"light":"dark"));document.documentElement.setAttribute("data-theme",r);document.documentElement.setAttribute("data-theme-pref",t);}catch(e){document.documentElement.setAttribute("data-theme","dark");}})();
+</script>
 </head>
 <body>
 <header>
-<div class="hrow"><h1>VPC 网络台账<span>地址规划 · 互联关系 · 冲突体检</span></h1><div class="stats" id="stats"></div></div>
+<div class="hrow"><h1>VPC 网络台账<span>地址规划 · 互联关系 · 冲突体检</span></h1><div class="theme-sw" id="themeSw"><button data-t="light" onclick="setTheme('light')" title="白天">☀ 白天</button><button data-t="dark" onclick="setTheme('dark')" title="夜间">🌙 夜间</button><button data-t="auto" onclick="setTheme('auto')" title="跟随系统">跟随系统</button></div><div class="stats" id="stats"></div></div>
 <nav id="nav"></nav>
 </header>
 <main id="main"></main>
 <div class="modal-bg" id="modalBg"><div class="modal" id="modal"></div></div>
 <script>
 var DATA=null,TAB="overview";
-var TABS=[["overview","总览"],["vpcs","VPC 列表"],["subnets","子网"],["devices","设备"],["links","互联与拓扑"],["routes","静态路由"],["respools","资源池"],["health","体检"]];
+var TABS=[["overview","总览"],["vpcs","VPC 列表"],["subnets","子网"],["devices","设备"],["ip","IP 查询"],["links","互联与拓扑"],["routes","静态路由"],["respools","资源池"],["health","体检"]];
+var THEME_KEY="vpc_theme";
+function themeResolved(t){var m=window.matchMedia&&window.matchMedia("(prefers-color-scheme: light)");return t==="light"?"light":(t==="dark"?"dark":((m&&m.matches)?"light":"dark"));}
+function applyTheme(t){t=t||"auto";try{localStorage.setItem(THEME_KEY,t);}catch(e){};document.documentElement.setAttribute("data-theme",themeResolved(t));document.documentElement.setAttribute("data-theme-pref",t);var bs=document.querySelectorAll("#themeSw button");for(var i=0;i<bs.length;i++)bs[i].className=(bs[i].getAttribute("data-t")===t?"on":"");}
+function setTheme(t){applyTheme(t);}
+(function(){var m=window.matchMedia&&window.matchMedia("(prefers-color-scheme: light)");if(m&&m.addEventListener)m.addEventListener("change",function(){if((document.documentElement.getAttribute("data-theme-pref")||"auto")==="auto")document.documentElement.setAttribute("data-theme",themeResolved("auto"));});applyTheme(document.documentElement.getAttribute("data-theme-pref")||"auto");})();
 var KINDNAME={peering:"对等连接",vpn:"VPN",cn2_1124:"CN2-1124",cloud_dedicated:"云专网",dedicated_line:"专线",cen:"云企业网"};
 var KINDCLS={peering:1,vpn:1,cn2_1124:1,cloud_dedicated:1,dedicated_line:1,cen:1};
 var LINK_PRESETS=[["peering","对等连接"],["vpn","VPN"],["cn2_1124","CN2-1124"],["cloud_dedicated","云专网"]];
+var CEPE_LABEL={a_ce:"A 端 CE",a_pe:"A 端 PE",b_ce:"B 端 CE",b_pe:"B 端 PE"};
 function kindName(k){return KINDNAME[k]||k||"未分类";}
 function kindClass(k){return KINDCLS[k]?k:"other";}
 function kindLabel(k){var s=kindName(k);return s.length>16?s.slice(0,15)+"…":s;}
@@ -195,6 +213,7 @@ function render(){if(ISFS&&!document.querySelector(".topo-stage")){ISFS=false;do
   else if(TAB==="vpcs")m.innerHTML=viewVpcs();
   else if(TAB==="subnets")m.innerHTML=viewSubnets();
   else if(TAB==="devices")m.innerHTML=viewDevices();
+  else if(TAB==="ip")m.innerHTML=viewIp();
   else if(TAB==="links")m.innerHTML=viewLinks();
   else if(TAB==="routes")m.innerHTML=viewRoutes();
   else if(TAB==="respools")m.innerHTML=viewResPools();
@@ -241,7 +260,7 @@ function viewVpcs(){var rows=DATA.vpcs.map(function(v){
    var lc=DATA.links.filter(function(l){return l.a_vpc_id===v.id||l.b_vpc_id===v.id;}).length;
    return "<tr><td><b>"+esc(v.name)+"</b></td>"+
     '<td class="mono">'+esc(v.cidr)+(v.ext_cidr?'<div style="color:var(--dim);font-size:11px">+ '+esc(v.ext_cidr)+'</div>':"")+"</td>"+
-    '<td><span class="tag '+v.role+'">'+(v.role==="hub"?"中心 HUB":"普通 VPC")+"</span>"+(v.transit?' <span class="tag" style="color:#d29922;border-color:#9e6a03">中转</span>':"")+"</td>"+
+    '<td><span class="tag '+v.role+'">'+(v.role==="hub"?"中心 HUB":"普通 VPC")+"</span>"+(v.transit?' <span class="tag" style="color:var(--warn);border-color:var(--warnline)">中转</span>':"")+"</td>"+
      "<td>"+(v.routing_domain?'<span class=mono>'+esc(v.routing_domain)+'</span>':'<span style="color:var(--dim)">default</span>')+"</td>"+
     "<td>"+(v.res_pool_id?esc(resPoolName(v.res_pool_id)):'<span style="color:var(--dim)">—</span>')+"</td>"+
      "<td>"+esc(v.region)+"</td><td>"+esc(v.tenant)+"</td>"+
@@ -251,11 +270,9 @@ function viewVpcs(){var rows=DATA.vpcs.map(function(v){
     "<td>"+sc+"</td><td>"+lc+"</td>"+
     '<td><button class="act" onclick="editVpc('+v.id+')">编辑</button>'+
      '<button class="act" onclick="editLink(0,'+v.id+')">互连…</button>'+
-     (v.role==="hub"?"":'<button class="act lnk" onclick="autoLinkPick('+v.id+')" title="选择互联类型后连到 HUB；不连 hub 也完全合法">连到 HUB</button>')+
      '<button class="act del" onclick="delEntity(\'vpc\','+v.id+')">删除</button></td></tr>';}).join("");
   return '<div class="card"><h2>VPC 台账 <em>'+DATA.vpcs.length+' 个</em></h2>'+
    '<div class="toolbar"><button class="primary" onclick="editVpc()">+ 新增 VPC</button>'+
-   '<button class="ghost" onclick="autoLinkPick(0)" title="选择互联类型，把所有还没连 hub 的 VPC 一次性连到 hub。可选操作，不连 hub 也合法">一键挂到 HUB</button>'+
    '<button class="ghost" onclick="dl(\'vpcs\')">导出 CSV</button>'+
    '<button class="ghost" onclick="importModal(\'vpc\')">批量导入</button>'+
    '<input type="text" id="q" placeholder="搜索名称/网段/租户…" oninput="filterTable(this.value)"></div>'+
@@ -274,12 +291,15 @@ function viewSubnets(){var vm={};DATA.vpcs.forEach(function(v){vm[v.id]=v;});
    '<button class="ghost" onclick="importModal(\'subnet\')">批量导入</button>'+
    '<input type="text" id="q" placeholder="搜索…" oninput="filterTable(this.value)"></div>'+
    '<table id="tbl"><thead><tr><th>名称</th><th>网段</th><th>所属 VPC</th><th>可用区</th><th>用途</th><th></th></tr></thead><tbody>'+rows+"</tbody></table></div>";}
+function linkCepe(l){var o={};(DATA.devices||[]).forEach(function(d){if(String(d.link_id)===String(l.id)&&d.cepe)o[d.cepe]=d.ip||"";});return o;}
 function viewLinks(){var vm={};DATA.vpcs.forEach(function(v){vm[v.id]=v;});
   var rows=DATA.links.map(function(l){var a=vm[l.a_vpc_id]||{},b=vm[l.b_vpc_id]||{};
    var sa=routeSideStat(l,l.a_vpc_id),sb=routeSideStat(l,l.b_vpc_id);
    var badge=(sa.blocked.length||sb.blocked.length)?'<span style="color:var(--err)">⚠ 子网重叠</span>':('<span style="color:var(--muted)">'+(sa.n+sb.n)+' 条</span>');
+   var cp=linkCepe(l);
+   var cptxt=(cp.a_ce||cp.a_pe||cp.b_ce||cp.b_pe)?'<div class="hintline" style="margin-top:2px;font-size:11px">A CE '+esc(cp.a_ce||"—")+' / PE '+esc(cp.a_pe||"—")+'<br>B CE '+esc(cp.b_ce||"—")+' / PE '+esc(cp.b_pe||"—")+'</div>':"";
    return "<tr><td><b>"+esc(a.name||"")+"</b> ↔ <b>"+esc(b.name||"")+"</b></td>"+
-    '<td><span class="tag '+kindClass(l.kind)+'">'+esc(kindName(l.kind))+"</span></td>"+
+    '<td><span class="tag '+kindClass(l.kind)+'">'+esc(kindName(l.kind))+"</span>"+cptxt+"</td>"+
     "<td>"+esc(l.bandwidth||"—")+"</td><td>"+esc(l.status)+"</td>"+
     "<td>"+badge+"</td>"+
     '<td><button class="act" onclick="editLink('+l.id+')">编辑</button><button class="act del" onclick="delEntity(\'link\','+l.id+')">删除</button></td></tr>';}).join("");
@@ -290,17 +310,17 @@ function viewLinks(){var vm={};DATA.vpcs.forEach(function(v){vm[v.id]=v;});
    '<div class="hintline" style="margin:0 0 10px">静态路由全部手工维护，系统只登记、不自动生成，也不判断每条互联是否配齐。子网地址重叠会单独标出；路由冲突在体检里报。</div>'+
    '<table id="tbl"><thead><tr><th>两端</th><th>类型</th><th>带宽</th><th>状态</th><th>路由</th><th></th></tr></thead><tbody>'+rows+"</tbody></table></div>";}
 function legendHtml(){return '<div class="legend">'+
-   '<span><i style="background:#4a9eff"></i>对等连接</span>'+
-   '<span><i style="background:#d29922"></i>VPN</span>'+
-   '<span><i style="background:#f778ba"></i>CN2-1124</span>'+
-   '<span><i style="background:#39c5cf"></i>云专网</span>'+
-   '<span><i style="background:#8b98a8"></i>其他</span></div>';}
+   '<span><i style="background:var(--accent)"></i>对等连接</span>'+
+   '<span><i style="background:var(--warn)"></i>VPN</span>'+
+   '<span><i style="background:var(--pink)"></i>CN2-1124</span>'+
+   '<span><i style="background:var(--cyan)"></i>云专网</span>'+
+   '<span><i style="background:var(--dim)"></i>其他</span></div>';}
 
 var TOPO={pos:{},sig:"",edit:null},DRAG=null,DEVDRAG=null,PAN=null,VIEW={k:1,tx:0,ty:0},DIDFIT=false,DROP=null,PATH=null,PATH_REQ=0;
 var W2=1000,H2=620,DEV_R=24;
 var DEVKIND={firewall:"防火墙",router:"路由器",switch:"交换机",server:"服务器"};
-var DEVCOLOR={firewall:"#f0883e",router:"#4a9eff",switch:"#3fb950",server:"#39c5cf"};
-var LINKCOLOR={peering:"#4a9eff",dedicated_line:"#a371f7",cen:"#3fb950",vpn:"#d29922"};
+var DEVCOLOR={firewall:"var(--firewall)",router:"var(--accent)",switch:"var(--ok)",server:"var(--cyan)"};
+var LINKCOLOR={peering:"var(--accent)",dedicated_line:"var(--hub)",cen:"var(--ok)",vpn:"var(--warn)"};
 var LAY={pad:14,head:50,subW:166,gap:12,rowH:56,subHead:34};
 
 function byId(id){var a=(DATA&&DATA.vpcs)||[];for(var i=0;i<a.length;i++){if(String(a[i].id)===String(id))return a[i];}return null;}
@@ -309,6 +329,60 @@ function devById(id){var a=(DATA&&DATA.devices)||[];for(var i=0;i<a.length;i++){
 function topoSvg(){return document.getElementById("topo");}
 function topoWorld(){return document.getElementById("topo-world");}
 function postJson(path,body){return api(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});}
+function viewIp(){
+  return `<div class="card"><h2>IP 查询</h2>
+    <form class="toolbar" onsubmit="queryIp();return false">
+      <label for="ipQ">IPv4 地址或网段</label>
+      <input type="text" id="ipQ" placeholder="10.0.1.25 或 10.0.1.0/24" style="max-width:100%" autocomplete="off" required>
+      <button class="primary" type="submit">查询</button>
+    </form>
+    <p class="hintline">仅查询当前台账，不探测实际网络。未登记或空闲不代表实际可用，分配前请核实。</p></div>
+    <div id="ipResult" aria-live="polite"></div>`;
+}
+var IP_REQ=0;
+function queryIp(){
+  var q=val("ipQ").trim(),box=document.getElementById("ipResult"),req=++IP_REQ;
+  if(!q){box.textContent="请输入 IPv4 地址或网段";return;}
+  box.textContent="正在查询…";
+  return postJson("/api/ip",{q:q}).then(function(res){
+    if(req!==IP_REQ)return;
+    var b=res.body||{};
+    if(!res.ok||!b.ok){box.textContent=b.error||"查询失败，请重试";return;}
+    box.innerHTML=ipResultHtml(b);
+  }).catch(function(){if(req===IP_REQ)box.textContent="查询失败，请检查连接后重试";});
+}
+function ipResultHtml(b){
+  function relation(h){
+    if(!b.is_range)return "包含该地址";
+    if((h.cidr||h.subnet_cidr)===b.normalized)return "完全相同";
+    return h.kind==="contain"?"覆盖查询段":h.kind==="inside"?"位于查询段内":"部分重叠";
+  }
+  function table(title,cols,rows){
+    var head=cols.map(function(c){return "<th>"+c+"</th>";}).join("");
+    var body=rows.map(function(row){return "<tr>"+row.map(function(c){
+      return "<td>"+esc(c==null||c===""?"—":c)+"</td>";
+    }).join("")+"</tr>";}).join("");
+    return `<div class="card" style="overflow:auto"><h2>${title}<em>${rows.length} 条</em></h2>`+
+      (rows.length?`<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`:"暂无记录")+"</div>";
+  }
+  var vs=b.vpc_hits,ss=b.subnet_hits,ds=b.device_hits;
+  var color=b.special?"warn":b.verdict==="free"?"ok":b.verdict==="used"?"err":"warn";
+  var out=`<div class="card"><h2 style="flex-wrap:wrap"><span class="mono">${esc(b.normalized)}</span><span class="tag" style="color:var(--${color})">${esc(b.label)}</span></h2>${esc(b.summary)}`;
+  if(b.special)out+=`<p style="color:var(--warn)">特殊地址：${esc(b.special)}</p>`;
+  if(b.is_range)out+=`<p>共 ${esc(b.total_count)} 个地址，台账空闲 ${esc(b.free_count)} 个。完整覆盖查询段的 VPC 网段 ${esc(b.covered_by_vpcs)} 条，子网 ${esc(b.covered_by_subnets)} 条。</p>`;
+  out+="</div>";
+  out+=table("VPC 网段",["VPC","角色","网段类型","网段","与查询范围的关系"],vs.map(function(h){
+    return [h.vpc_name,h.role==="hub"?"中心 HUB":"普通 VPC",h.cidr_role,h.cidr,relation(h)];}));
+  out+=table("子网",["子网","网段","所属 VPC","用途","与查询范围的关系"],ss.map(function(h){
+    return [h.subnet_name,h.subnet_cidr,h.vpc_name,h.purpose,relation(h)];}));
+  out+=table("设备",["名称","IP","登记地址","类型","状态","VPC","子网","子网网段","互联","端点"],ds.map(function(d){
+    return [d.name,d.ip,d.ip_raw,DEVKIND[d.kind]||d.kind,d.status,d.vpc_name,d.subnet_name,d.subnet_cidr,d.link_name||(d.link_id?"#"+d.link_id:""),CEPE_LABEL[d.cepe]||d.cepe];}));
+  if(b.is_range){
+    out+=table("空闲区间",["起始地址","结束地址","地址数"],b.free_ranges.map(function(r){return [r.start,r.end,r.count];}));
+    if(b.free_truncated)out+=`<p style="color:var(--warn)">仅列出前 ${b.free_ranges.length} 个空闲区间，请缩小查询范围查看其余区间。</p>`;
+  }
+  return out;
+}
 
 function devIcon(kind){
   if(kind==="firewall")return '<rect x="-9" y="-7" width="18" height="14" rx="1.6"/><path d="M-9 -2.3h18M-9 2.3h18M-3 -7v4.7M3 -2.3v4.6M-3 2.3V7M3 2.3V7"/>';
@@ -317,7 +391,7 @@ function devIcon(kind){
   return '<rect x="-9" y="-6" width="18" height="12" rx="2"/><path d="M-4.5 -1.5h8M1.5 -1.5l-2-2M1.5 -1.5l-2 2M4.5 3h-8M-1.5 3l2-2M-1.5 3l2 2"/>';
 }
 function devIconSvg(kind,size,color){
-  var sty="color:"+(color||DEVCOLOR[kind]||"#4a9eff")+";width:"+size+"px;height:"+size+"px;max-width:"+size+"px;display:inline-block;vertical-align:-4px;margin:0;flex:0 0 auto";
+  var sty="color:"+(color||DEVCOLOR[kind]||"var(--accent)")+";width:"+size+"px;height:"+size+"px;max-width:"+size+"px;display:inline-block;vertical-align:-4px;margin:0;flex:0 0 auto";
   return '<svg viewBox="-12 -12 24 24" style="'+sty+'" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">'+devIcon(kind)+'</svg>';
 }
 
@@ -689,12 +763,12 @@ function topoInner(){
     var va=vm[l.a_vpc_id],vb=vm[l.b_vpc_id];
     if(!a||!b||!va||!vb)return;
     var seg=zoneEdge(a,zoneOf(va),b,zoneOf(vb));
-    var col=LINKCOLOR[l.kind]||"#8b98a8";
+    var col=LINKCOLOR[l.kind]||"var(--dim)";
     var dash=l.kind==="dedicated_line"?"7 5":(l.kind==="vpn"?"3 4":"");
     var pcls=pathLinkClass(l.id);
     s+='<line class="'+pcls+'" x1="'+seg.x1.toFixed(1)+'" y1="'+seg.y1.toFixed(1)+'" x2="'+seg.x2.toFixed(1)+'" y2="'+seg.y2.toFixed(1)+'" stroke="'+col+'" stroke-width="2"'+(dash?' stroke-dasharray="'+dash+'"':'')+' opacity=".55"/>';
     // 去回程同一条链路：底层蓝色加粗，上面再叠一条绿色虚线，两个方向都能看出来
-    if(pcls==="path-both")s+='<line class="path-both-rev" x1="'+seg.x1.toFixed(1)+'" y1="'+seg.y1.toFixed(1)+'" x2="'+seg.x2.toFixed(1)+'" y2="'+seg.y2.toFixed(1)+'" stroke="#3fb950" stroke-width="2.2" stroke-dasharray="7 5" opacity="1" pointer-events="none"/>';
+    if(pcls==="path-both")s+='<line class="path-both-rev" x1="'+seg.x1.toFixed(1)+'" y1="'+seg.y1.toFixed(1)+'" x2="'+seg.x2.toFixed(1)+'" y2="'+seg.y2.toFixed(1)+'" stroke="var(--ok)" stroke-width="2.2" stroke-dasharray="7 5" opacity="1" pointer-events="none"/>';
     // 每条互联在两端各放一个「路由」按钮：点开可看这一侧经本互联建立的路由
     var dux=(b.x-a.x),duy=(b.y-a.y),dd=Math.sqrt(dux*dux+duy*duy)||1;dux/=dd;duy/=dd;
     var rsa=routeSideStat(l,l.a_vpc_id),rsb=routeSideStat(l,l.b_vpc_id);
@@ -710,7 +784,7 @@ function topoInner(){
       if(hidden)return;
       var blk=rsa.blocked.length+rsb.blocked.length;
       var lbl=kindLabel(l.kind)+(blk?" · 子网重叠":"");
-      var lc=blk?"#f85149":col;
+      var lc=blk?"var(--err)":col;
       // 先只登记，等「路由」按钮位置定下来后统一避让，避免高清下标签互相压字
       ep.push({x:mx,y:my-6,lbl:lbl,lc:lc});
     }
@@ -733,14 +807,14 @@ function topoInner(){
   }
   rp.forEach(function(it){
     var rn=it.n;
-    var rc=it.blocked?"#f85149":"#8b98a5";
+    var rc=it.blocked?"var(--err)":"var(--muted)";
     var rt=it.blocked?"子网重叠":("路由 "+rn);
     var rw=it.blocked?48:40;
     var rtip=it.blocked?('对端子网与本 VPC 子网地址重叠（'+it.blocked+' 个重叠子网），不能直连；请拆分子网或做 NAT / VRF'):
              ('这一侧启用 '+rn+' 条路由');
     pills+='<g class="rtbtn" data-link="'+it.l.id+'" data-vpc="'+it.vid+'">'+
       '<title>查看 '+esc(it.v.name)+' 经「'+esc(it.l.name||"")+'」的路由（'+esc(rtip)+'）</title>'+
-      '<rect x="'+(it.x-rw/2).toFixed(1)+'" y="'+(it.y-8).toFixed(1)+'" width="'+rw+'" height="16" rx="8" fill="#0d1117" stroke="'+rc+'" stroke-width="1" opacity=".95"/>'+
+      '<rect x="'+(it.x-rw/2).toFixed(1)+'" y="'+(it.y-8).toFixed(1)+'" width="'+rw+'" height="16" rx="8" fill="var(--bg2)" stroke="'+rc+'" stroke-width="1" opacity=".95"/>'+
       '<text x="'+it.x.toFixed(1)+'" y="'+(it.y+3).toFixed(1)+'" text-anchor="middle" font-size="8.5" fill="'+rc+'">'+rt+'</text></g>';
   });
   // 边标签避让：「路由」胶囊占位后，把连线中点的链路类型标签挪开，
@@ -751,24 +825,22 @@ function topoInner(){
       var rw=it.blocked?48:40;
       pills.push({x:it.x-rw/2,y:it.y-8,w:rw,h:16});
     });
-    ep.forEach(function(e){
-      var tw=e.lbl.length*5.4+6, th=12;
-      var box={x:e.x-tw/2,y:e.y-th+2,w:tw,h:th};
-      for(var pass=0;pass<8;pass++){
-        var moved=false;
-        pills.forEach(function(pb){
-          if(box.x<pb.x+pb.w&&pb.x<box.x+box.w&&box.y<pb.y+pb.h&&pb.y<box.y+box.h){
-            // 标签整体沿法线方向推开，优先往上，被占就往下
-            var up=pb.y-box.y-box.h, dn=box.y-(pb.y+pb.h);
-            e.y += (up>dn?-1:1)*Math.max(6,Math.min(14,Math.abs(Math.min(up,dn))+4));
-            box.y=e.y-th+2;
-            moved=true;
-          }
-        });
-        if(!moved)break;
+    function hitPill(box){
+      for(var i=0;i<pills.length;i++){var pb=pills[i];
+        if(box.x<pb.x+pb.w&&pb.x<box.x+box.w&&box.y<pb.y+pb.h&&pb.y<box.y+box.h)return true;}
+      return false;
+    }
+    function twOf(lbl){var tw=6;for(var ci=0;ci<lbl.length;ci++){var cc=lbl.charCodeAt(ci);tw+=(cc>=0x3400&&cc<=0x9fff)?9:9*0.56;}return tw;}
+    function avoid(e){
+      var tw=twOf(e.lbl), th=12, bx=e.x-tw/2, y0=e.y;
+      var offs=[0,-18,18,-36,36,-54,54,-72,72,-90,90,-108,108];
+      e.box={x:bx,y:y0-th+2,w:tw,h:th};
+      for(var oi=0;oi<offs.length;oi++){
+        var bb={x:bx,y:y0-th+2+offs[oi],w:tw,h:th};
+        if(!hitPill(bb)){e.y=y0+offs[oi];e.box=bb;break;}
       }
-      e.box=box;
-    });
+    }
+    ep.forEach(avoid);
     // 标签之间再互相推开一次
     for(var pa=0;pa<ep.length;pa++)for(var pb2=pa+1;pb2<ep.length;pb2++){
       var A=ep[pa].box,B=ep[pb2].box;
@@ -778,46 +850,47 @@ function topoInner(){
         A.y=ep[pa].y-10;B.y=ep[pb2].y-10;
       }
     }
+    ep.forEach(avoid);
     ep.forEach(function(e){
-      s+='<text x="'+e.x.toFixed(1)+'" y="'+e.y.toFixed(1)+'" text-anchor="middle" font-size="9" fill="'+e.lc+'" stroke="#0d1117" stroke-width="3" paint-order="stroke" opacity=".95">'+esc(e.lbl)+'</text>';
+      s+='<text x="'+e.x.toFixed(1)+'" y="'+e.y.toFixed(1)+'" text-anchor="middle" font-size="9" fill="'+e.lc+'" stroke="var(--bg2)" stroke-width="3" paint-order="stroke" opacity=".95">'+esc(e.lbl)+'</text>';
     });
   })();
   DATA.vpcs.forEach(function(v){
     var p=TOPO.pos[v.id];if(!p)return;
     var L=layoutOf(v),hub=v.role==="hub";
-    var col=hub?"#a371f7":"#4a9eff";
+    var col=hub?"var(--hub)":"var(--accent)";
     var fill=hub?"rgba(163,113,247,.075)":"rgba(74,158,255,.055)";
     var vcls=pathVpcClass(v.id);
     s+='<g class="tnd '+vcls+'" data-vid="'+v.id+'">'+
       '<rect x="'+(p.x-L.hw).toFixed(1)+'" y="'+(p.y-L.hh).toFixed(1)+'" width="'+(L.hw*2).toFixed(1)+'" height="'+(L.hh*2).toFixed(1)+'" rx="16" fill="'+fill+'" stroke="'+col+'" stroke-width="1.4"/>';
-    s+='<text class="zn" x="'+(p.x-L.hw+14).toFixed(1)+'" y="'+(p.y-L.hh+20).toFixed(1)+'" font-size="12" font-weight="600" fill="#e6edf3">'+esc(v.name)+'</text>'+
-      '<text x="'+(p.x-L.hw+14).toFixed(1)+'" y="'+(p.y-L.hh+35).toFixed(1)+'" font-size="9" font-family="ui-monospace,Menlo,monospace" fill="#8b98a8">'+esc(vpcCidrText(v))+'</text>'+
-      (hub?'<text x="'+(p.x+L.hw-14).toFixed(1)+'" y="'+(p.y-L.hh+20).toFixed(1)+'" text-anchor="end" font-size="9" fill="#a371f7">中心 HUB</text>':'');
+    s+='<text class="zn" x="'+(p.x-L.hw+14).toFixed(1)+'" y="'+(p.y-L.hh+20).toFixed(1)+'" font-size="12" font-weight="600" fill="var(--text)">'+esc(v.name)+'</text>'+
+      '<text x="'+(p.x-L.hw+14).toFixed(1)+'" y="'+(p.y-L.hh+35).toFixed(1)+'" font-size="9" font-family="ui-monospace,Menlo,monospace" fill="var(--dim)">'+esc(vpcCidrText(v))+'</text>'+
+      (hub?'<text x="'+(p.x+L.hw-14).toFixed(1)+'" y="'+(p.y-L.hh+20).toFixed(1)+'" text-anchor="end" font-size="9" fill="var(--hub)">中心 HUB</text>':'');
     L.boxes.forEach(function(b){
       if(b.empty){
         var ex0=p.x+b.x-b.hw,ey0=p.y+b.y-b.hh;
-        s+='<rect x="'+ex0.toFixed(1)+'" y="'+ey0.toFixed(1)+'" width="'+(b.hw*2).toFixed(1)+'" height="'+(b.hh*2).toFixed(1)+'" rx="8" fill="none" stroke="#2b3542" stroke-width="1" stroke-dasharray="4 4"/>'+
-          '<text x="'+(p.x+b.x).toFixed(1)+'" y="'+(p.y+b.y+4).toFixed(1)+'" text-anchor="middle" font-size="8.5" fill="#4c5866">还没有子网</text>';
+        s+='<rect x="'+ex0.toFixed(1)+'" y="'+ey0.toFixed(1)+'" width="'+(b.hw*2).toFixed(1)+'" height="'+(b.hh*2).toFixed(1)+'" rx="8" fill="none" stroke="var(--gridline)" stroke-width="1" stroke-dasharray="4 4"/>'+
+          '<text x="'+(p.x+b.x).toFixed(1)+'" y="'+(p.y+b.y+4).toFixed(1)+'" text-anchor="middle" font-size="8.5" fill="var(--gridtext)">还没有子网</text>';
         return;
       }
       var isEmpty=!b.devs.length;
       var bw2=isEmpty?Math.min(b.hw*2,120):b.hw*2;
       var bh2=isEmpty?74:b.hh*2;
       var bx=p.x+b.x-bw2/2,by=p.y+b.y-bh2/2;
-      s+='<rect x="'+bx.toFixed(1)+'" y="'+by.toFixed(1)+'" width="'+bw2.toFixed(1)+'" height="'+bh2.toFixed(1)+'" rx="8" fill="rgba(255,255,255,.02)" stroke="'+(b.loose?"#6b5324":"#2b3542")+'" stroke-width="1"'+(b.loose?' stroke-dasharray="5 4"':'')+'/>'+
-        '<text x="'+(bx+8).toFixed(1)+'" y="'+(by+13).toFixed(1)+'" font-size="9" fill="#93a1b1">'+esc(clipSvg(b.name,bw2-16,9))+'</text>'+
-        (b.cidr?'<text x="'+(bx+8).toFixed(1)+'" y="'+(by+26).toFixed(1)+'" font-size="7.5" font-family="ui-monospace,Menlo,monospace" fill="#66727f">'+esc(b.cidr)+'</text>':'')+
-        (isEmpty?'<text x="'+(p.x+b.x).toFixed(1)+'" y="'+(by+bh2-10).toFixed(1)+'" text-anchor="middle" font-size="8" fill="#4c5866">空</text>':'');
+      s+='<rect x="'+bx.toFixed(1)+'" y="'+by.toFixed(1)+'" width="'+bw2.toFixed(1)+'" height="'+bh2.toFixed(1)+'" rx="8" fill="rgba(255,255,255,.02)" stroke="'+(b.loose?"var(--loose)":"var(--gridline)")+'" stroke-width="1"'+(b.loose?' stroke-dasharray="5 4"':'')+'/>'+
+        '<text x="'+(bx+8).toFixed(1)+'" y="'+(by+13).toFixed(1)+'" font-size="9" fill="var(--sublabel)">'+esc(clipSvg(b.name,bw2-16,9))+'</text>'+
+        (b.cidr?'<text x="'+(bx+8).toFixed(1)+'" y="'+(by+26).toFixed(1)+'" font-size="7.5" font-family="ui-monospace,Menlo,monospace" fill="var(--cidrtext)">'+esc(b.cidr)+'</text>':'')+
+        (isEmpty?'<text x="'+(p.x+b.x).toFixed(1)+'" y="'+(by+bh2-10).toFixed(1)+'" text-anchor="middle" font-size="8" fill="var(--gridtext)">空</text>':'');
     });
     s+='</g>';
   });
   (DATA.devices||[]).forEach(function(d){
     var q=devPos(d);if(!q)return;
-    var x=q.x,y=q.y,col=DEVCOLOR[d.kind]||"#4a9eff";
-    s+='<g class="dev" data-did="'+d.id+'" data-vpc="'+d.vpc_id+'" transform="translate('+x.toFixed(1)+','+y.toFixed(1)+')">'+
-      '<circle r="'+DEV_R+'" fill="#0d1117" stroke="'+col+'" stroke-width="1.4"/>'+
+    var x=q.x,y=q.y,col=DEVCOLOR[d.kind]||"var(--accent)";
+    s+='<g class="dev" data-did="'+d.id+'" data-vpc="'+d.vpc_id+'" transform="translate('+x.toFixed(1)+','+y.toFixed(1)+')"><title>'+esc(d.name)+'</title>'+
+      '<circle r="'+DEV_R+'" fill="var(--bg2)" stroke="'+col+'" stroke-width="1.4"/>'+
       '<g transform="translate(-9,-9)" fill="none" stroke="'+col+'" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">'+devIcon(d.kind)+'</g>'+
-      '<text class="dn" y="'+(DEV_R+14)+'" text-anchor="middle" font-size="9.5" fill="#8b98a8">'+esc(d.name)+'</text>'+
+      '<text class="dn" y="'+(DEV_R+14)+'" text-anchor="middle" font-size="9.5" fill="var(--dim)">'+(d.cepe?esc(clipSvg(d.name,54,9.5)):esc(d.name))+'</text>'+
       '</g>';
   });
   s+=pills;
@@ -1130,6 +1203,7 @@ function topoUp(){
   }
 }
 function checkMovedIp(d){
+  if(d.cepe)return;
   var s=null;
   (DATA.subnets||[]).forEach(function(x){if(String(x.id)===String(d.subnet_id))s=x;});
   var n=ipToInt(d.ip);
@@ -1217,7 +1291,7 @@ function paletteHtml(){
   var h='<div class="pal-hint">拖到右边<br>画布中</div>';
   items.forEach(function(it){
     var k=it[0];
-    var ic=(k==="__vpc__")?'<svg viewBox="-12 -12 24 24" style="color:#a371f7;width:26px;height:26px;max-width:26px;display:inline-block;margin:0" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="-10" y="-7" width="20" height="14" rx="3" stroke-dasharray="3 2"/></svg>':devIconSvg(k,26);
+    var ic=(k==="__vpc__")?'<svg viewBox="-12 -12 24 24" style="color:var(--hub);width:26px;height:26px;max-width:26px;display:inline-block;margin:0" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="-10" y="-7" width="20" height="14" rx="3" stroke-dasharray="3 2"/></svg>':devIconSvg(k,26);
     h+='<div class="pal-item" draggable="true" data-kind="'+k+'" ondragstart="palDrag(event,\''+k+'\')"><span class="pal-ic">'+ic+'</span><span>'+it[1]+'</span></div>';
   });
   return h;
@@ -1273,6 +1347,10 @@ function topoHtml(){
     '<button class="topo-zoom" onclick="topoZoom(-1)">－</button>'+
     '<button class="ghost" onclick="resetTopo()">重置布局</button>'+
     '<button class="ghost" id="btn-fs" onclick="toggleFs()">⛶ 全屏</button>'+
+    '<button class="ghost" onclick="exportTopology(\'png\')">导出 PNG</button>'+
+    '<button class="ghost" onclick="exportTopology(\'jpg\')">导出 JPG</button>'+
+    '<button class="ghost" onclick="exportTopology(\'drawio\')">导出 draw.io</button>'+
+    '<button class="ghost" onclick="exportTopology(\'vsdx\')">导出 VSDX</button>'+
     '<span class="hint" style="margin-left:auto">拖动区域/设备调整位置 · 右键名称改名 · 点连线端点「路由」看这一侧路由 · 滚轮缩放 · Esc 退出全屏</span></div>';
   var svg='<svg id="topo" viewBox="0 0 1000 620" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg"><g id="topo-world"></g></svg>';
   return '<div class="topo-row"><div class="palette">'+paletteHtml()+'</div>'+
@@ -1356,12 +1434,14 @@ function devVpcChange(sel){
 }
 function devCheck(){
   var box=document.getElementById("f_dchk");if(!box)return;
+  if(val("f_dcepe")){box.innerHTML='<span style="color:var(--dim)">CE/PE 地址不要求在所属 VPC 网段内，随互联保存同步</span>';return;}
   var vid=val("f_dvpc"),sid=val("f_dsub"),ip=val("f_dip").trim();
   var v=byId(vid),s=null;
   (DATA.subnets||[]).forEach(function(x){if(String(x.id)===String(sid))s=x;});
-  if(!ip){box.innerHTML=s?'<span style="color:#8b98a8">已挂到子网 '+esc(s.name)+'（'+esc(s.cidr)+'）</span>':'';return;}
+  if(!ip){box.innerHTML=s?'<span style="color:var(--dim)">已挂到子网 '+esc(s.name)+'（'+esc(s.cidr)+'）</span>':'';return;}
+  if(ip.indexOf("/")>=0&&!val("f_dcepe")){box.innerHTML='<span style="color:var(--warn)">管理 IP 不要带掩码，只有 CE/PE 地址允许写 /掩码</span>';return;}
   var n=ipToInt(ip);
-  if(isNaN(n)){box.innerHTML='<span style="color:var(--warn)">IP 格式不对，应形如 10.0.1.5</span>';return;}
+  if(isNaN(n)){box.innerHTML='<span style="color:var(--warn)">IP 格式不对，应形如 10.0.1.5 或 192.0.2.250/30</span>';return;}
   if(s){
     var r=netRange(s.cidr);
     if(!r){box.innerHTML='';return;}
@@ -1415,6 +1495,7 @@ function editDevice(id,preset){
       '<div id="f_dpeer_box" style="display:none"><div class="field"><label>对端 VPC</label><select id="f_dpeer"></select></div>'+
       '<div class="hint">会建一条 VPC 级对等连接；设备本身不是端点，图上也不会画到设备。已存在则复用。</div></div>')+
     '<input type="hidden" id="f_dkind" value="'+kd+'">'+
+    '<input type="hidden" id="f_dcepe" value="'+esc(c.cepe||"")+'">'+
     '<input type="hidden" id="f_ddx" value="'+(c.dx||0)+'">'+
     '<input type="hidden" id="f_ddy" value="'+(c.dy||0)+'">'+
     '<div class="modal-foot"><button class="ghost" onclick="closeModal()">取消</button>'+
@@ -1476,7 +1557,7 @@ function viewDevices(){
   var ds=DATA.devices||[];
   var rows=ds.map(function(d){
     var v=vm[d.vpc_id]||{},s=sm[d.subnet_id]||{};
-    return "<tr><td>"+devIconSvg(d.kind,18)+" <b>"+esc(d.name)+"</b></td>"+
+    return "<tr><td>"+devIconSvg(d.kind,18)+" <b>"+esc(d.name)+"</b>"+(d.cepe?' <span class="tag dev">'+(CEPE_LABEL[d.cepe]||d.cepe)+"</span>":"")+"</td>"+
       "<td>"+esc(DEVKIND[d.kind]||d.kind)+"</td>"+
       "<td>"+esc(v.name||"—")+"</td><td>"+esc(s.name||"—")+"</td>"+
       '<td class="mono">'+esc(d.ip||"—")+"</td><td>"+esc(d.model||"—")+"</td>"+
@@ -1520,7 +1601,7 @@ function openRouteMenu(ev,lid,vid){
   if(!l||!v)return;
   var ss=routeSideStat(l,vid),n=ss.n,blocked=ss.blocked.length;
   var stxt=blocked?"子网重叠":(n+" 条");
-  var scol=blocked?"color:#f85149;border-color:#da3633":"color:#8b98a5;border-color:#30363d";
+  var scol=blocked?"color:var(--err);border-color:var(--errline)":"color:var(--muted);border-color:var(--line2)";
   var d=document.createElement("div");
   d.className="rtmenu";d.id="rtmenu";
   d.innerHTML='<div class="rtm-h"><b>'+esc(v.name)+'</b><span>'+esc(kindName(l.kind))+'</span></div>'+
@@ -1552,7 +1633,7 @@ function showRoutePeek(lid,vid){
     return "<tr><td><b>"+esc(r.dest_cidr)+"</b></td>"+
       "<td>"+esc(routeHopText(r))+"</td>"+
       "<td>"+esc(r.metric||100)+"</td>"+
-      "<td>"+(st?'<span class="tag" style="color:var(--ok);border-color:#238636">启用</span>':'<span class="tag" style="color:var(--muted)">停用</span>')+"</td>"+
+      "<td>"+(st?'<span class="tag" style="color:var(--ok);border-color:var(--okline)">启用</span>':'<span class="tag" style="color:var(--muted)">停用</span>')+"</td>"+
       '<td><button class="act" onclick="closeModal();editRoute('+r.id+')">编辑</button></td></tr>';
   }).join("");
   var blkHint=side.blocked.length?
@@ -1578,7 +1659,7 @@ function viewRoutes(){
    return "<tr><td><b>"+esc(routeVpcName(r.vpc_id))+"</b></td>"+
     "<td>"+esc(r.dest_cidr)+"</td><td>"+esc(routeHopText(r))+"</td>"+
     "<td>"+esc(r.metric||100)+"</td>"+
-    "<td>"+(st?'<span class="tag" style="color:var(--ok);border-color:#238636">启用</span>':'<span class="tag" style="color:var(--muted)">停用</span>')+"</td>"+
+    "<td>"+(st?'<span class="tag" style="color:var(--ok);border-color:var(--okline)">启用</span>':'<span class="tag" style="color:var(--muted)">停用</span>')+"</td>"+
     "<td>"+esc(r.notes||"")+"</td>"+
     '<td><button class="act" onclick="editRoute('+r.id+')">编辑</button><button class="act del" onclick="delEntity(\'route\','+r.id+')">删除</button></td></tr>';
   }).join("");
@@ -1684,26 +1765,55 @@ function viewHealth(){var o='<div class="card"><h2>体检报告 <em>'+DATA.stats
    '<b>ROUTE_STALE_DEST</b> —— 目的网段不属于任何现有 VPC；如果对端改过网段，这条路由可能变黑洞。</div></div>';return o;}
 
 function dl(what){window.location.href="/api/export?what="+what;}
-var IMPSPEC={vpc:{t:"VPC",cols:"name,cidr,region,tenant,env,role,transit,cloud,cloud_id,notes,ext_cidr,routing_domain",
-  demo:"biz-e-prod,10.0.144.0/20,华东1,业务E,prod,spoke,0,aliyun,vpc-xxxx,新业务E生产,10.1.144.0/20,",
-  tip:"transit 填 1 表示允许作为中转；role 用 hub 或 spoke（spoke 就是普通 VPC，界面显示「普通 VPC」，不强制连 hub）；env 用 prod/test/dev；ext_cidr 是可选扩展网段；routing_domain 是可选路由域，留空为 default，不同域表示 NAT/VRF 隔离。"},
-  subnet:{t:"子网",cols:"vpc,name,cidr,az,purpose,notes",
-  demo:"biz-e-prod,web,10.0.144.0/24,az1,应用层,",
-  tip:"vpc 填所属 VPC 的名称或网段，必须先存在于台账里；子网网段必须落在该 VPC 的主网段或扩展网段内。"},
-  device:{t:"设备",cols:"name,kind,vpc,subnet,ip,model,status,notes",
-  demo:"fw-hub-01,firewall,sec-hub-01,untrust,10.0.0.10,PA-5220,active,互联网边界",
-  tip:"vpc 填 VPC 名称或网段；subnet 填该 VPC 下的子网名，可留空；kind 用 firewall/router/switch/server（也认中文）；status 用 active/standby/offline。"}};
+var IMPSPEC={vpc:{t:"VPC",cols:"名称,主网段,地域,租户,环境,角色,允许中转,云厂商,云上 VPC ID,备注,扩展网段,路由域",
+  tip:"「允许中转」填 1 表示允许作为中转；「角色」用 hub 或 spoke（spoke 就是普通 VPC，界面显示「普通 VPC」，不强制连 hub）；「环境」用 prod/test/dev；「扩展网段」可选；「路由域」可选，留空为 default，不同域表示 NAT/VRF 隔离。"},
+  subnet:{t:"子网",cols:"VPC,名称,网段,可用区,用途,备注",
+  tip:"「VPC」填所属 VPC 的名称或网段，必须先存在于台账里；子网网段必须落在该 VPC 的主网段或扩展网段内。"},
+  device:{t:"设备",cols:"名称,类型,VPC,子网,IP,型号,状态,备注",
+  tip:"「VPC」填 VPC 名称或网段；「子网」填该 VPC 下的子网名，可留空；「类型」用 firewall/router/switch/server（也认中文）；「状态」用 active/standby/offline。"}};
 function importModal(entity){var s=IMPSPEC[entity]||IMPSPEC.vpc;
   openModal('<h3>批量导入 '+s.t+'</h3>'+
-   '<div class="field"><label>CSV 内容（首行是列名，可以留空自动跳过）</label>'+
-   '<textarea id="imp_txt" rows="9" style="width:100%;font-family:ui-monospace,monospace;font-size:12px;background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:10px">'+
-   esc(s.cols+"\n"+s.demo)+"</textarea></div>"+
-   '<div class="hintline">列顺序：<code>'+esc(s.cols)+'</code><br>'+esc(s.tip)+
-   '<br>首行是列名时按列名取值（顺序随意、多出来的列忽略），所以「导出 CSV」出来的文件可以直接导回去；'+
+   '<div class="field"><label>第 1 步 · 拿模板</label>'+
+   '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">'+
+   '<button class="ghost" id="imp_dl">下载 CSV 模板</button>'+
+   '<span class="hintline" style="margin:0">用 Excel 打开填好，直接存成 .xlsx 上传就行；另存为 CSV 也认。</span></div></div>'+
+   '<div class="field"><label>第 2 步 · 选文件（.xlsx / .csv / .txt）</label>'+
+   '<input id="imp_file" type="file" accept=".xlsx,.xlsm,.csv,.txt" style="width:100%;background:var(--bg2);color:var(--text);border:1px solid var(--line2);border-radius:6px;padding:8px">'+
+   '<div id="imp_prev" class="hintline" style="margin-top:6px"></div></div>'+
+   '<div class="field"><label>第 3 步 · 核对内容，确认无误再导入（可以直接改）</label>'+
+   '<textarea id="imp_txt" rows="8" style="width:100%;font-family:ui-monospace,monospace;font-size:12px;background:var(--bg2);color:var(--text);border:1px solid var(--line2);border-radius:6px;padding:10px">'+
+   esc("# 点「下载 CSV 模板」拿模板，填好再上传；也可以把 CSV 直接粘到这里\n"+s.cols)+'</textarea></div>'+
+   '<div class="hintline">'+esc(s.tip)+
    '<br>以 # 开头的行会被当成注释跳过；同名记录已存在时跳过、不覆盖；出错的行会原样报回来，不会写入半条。</div>'+
    '<div id="imp_out" class="hintline"></div>'+
    '<div class="modal-foot"><button class="ghost" onclick="closeModal()">取消</button>'+
-   '<button class="primary" onclick="doImport(\''+entity+'\')">开始导入</button></div>');}
+   '<button class="primary" id="imp_go">开始导入</button></div>');
+  document.getElementById("imp_dl").onclick=function(){window.location.href="/api/template?entity="+entity;};
+  document.getElementById("imp_file").onchange=function(){pickImpFile(entity);};
+  document.getElementById("imp_go").onclick=function(){doImport(entity);};}
+function pickImpFile(entity){
+  var inp=document.getElementById("imp_file"),f=inp.files&&inp.files[0];
+  if(!f)return;
+  var pv=document.getElementById("imp_prev");
+  pv.style.color="var(--dim)";pv.textContent="读取 "+f.name+" …";
+  if(f.size>8*1024*1024){pv.style.color="var(--err)";pv.textContent="✗ 文件太大（上限 8MB）";return;}
+  var fr=new FileReader();
+  fr.onload=function(){
+    var b64=String(fr.result).split(",")[1]||"";
+    api("/api/import_file",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({entity:entity,filename:f.name,b64:b64})}).then(function(res){
+      var b=res.body||{};
+      if(!res.ok||b.ok===false){pv.style.color="var(--err)";pv.textContent="✗ "+(b.error||"读取失败");return;}
+      document.getElementById("imp_txt").value=b.text||"";
+      var v=b.preview||{},n=v.inserted||0,sk=v.skipped||0,er=(v.errors||[]).length;
+      var msg="✓ 已读取 "+f.name+"：可写入 "+n+" 条";
+      if(sk)msg+="，"+sk+" 条同名会跳过";
+      if(er)msg+="，"+er+" 行有问题";
+      pv.style.color=er?"var(--warn)":"var(--ok)";
+      pv.innerHTML=esc(msg)+(er?v.errors.map(function(e){
+        return '<div style="margin-top:4px">· 第 '+e.line+" 行："+esc(e.error)+'</div>';}).join(""):"");
+    });};
+  fr.readAsDataURL(f);}
 function doImport(entity){var txt=document.getElementById("imp_txt").value;
   var o=document.getElementById("imp_out");o.style.color="var(--dim)";o.textContent="导入中…";
   api("/api/import",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({entity:entity,text:txt})}).then(function(res){
@@ -1778,17 +1888,20 @@ function saveSubnet(id){post("/api/save",{entity:"subnet",data:{id:id||null,vpc_
 function vsel(sel){return DATA.vpcs.map(function(v){
    return '<option value="'+v.id+'"'+(String(sel)===String(v.id)?" selected":"")+">"+
      esc(v.name)+"  "+esc(vpcCidrText(v))+(v.role==="hub"?"  [HUB]":"")+"</option>";}).join("");}
-function ipToInt(ip){var p=String(ip).split(".");if(p.length!==4)return NaN;
+function ipToInt(ip){var p=String(ip||"").trim().split("/")[0].split(".");if(p.length!==4)return NaN;
+  if(!p.every(function(x){return /^\d+$/.test(x)&&+x<=255;}))return NaN;
   return ((+p[0]<<24)>>>0)+(+p[1]<<16)+(+p[2]<<8)+(+p[3]);}
 function netRange(c){var p=String(c).split("/");var n=parseInt(p[1],10);
   if(isNaN(n)||n<0||n>32)return null;var base=ipToInt(p[0]);if(isNaN(base))return null;
   var size=Math.pow(2,32-n);return {s:Math.floor(base/size)*size,e:Math.floor(base/size)*size+size-1,n:n};}
 function netKey(c){var r=netRange(c);return r?(r.s+"/"+r.n):String(c);}
+var EDIT_LINK_ID=0;
 function lnkWarn(){var el=document.getElementById("lnk_warn");if(!el)return;
   var a=val("f_a"),b=val("f_b");
   if(!a||!b){el.innerHTML="";return;}
   if(String(a)===String(b)){el.innerHTML='<span style="color:var(--err)">✗ 两端不能是同一个 VPC</span>';return;}
   var dup=DATA.links.filter(function(l){
+    if(EDIT_LINK_ID&&String(l.id)===String(EDIT_LINK_ID))return false;
     return (String(l.a_vpc_id)===String(a)&&String(l.b_vpc_id)===String(b))||
            (String(l.a_vpc_id)===String(b)&&String(l.b_vpc_id)===String(a));})[0];
   if(dup){el.innerHTML='<span style="color:var(--warn)">⚠ 这两个 VPC 之间已经有互联了（'+esc(dup.name)+'）</span>';return;}
@@ -1813,6 +1926,8 @@ function lnkWarn(){var el=document.getElementById("lnk_warn");if(!el)return;
   el.innerHTML='<span style="color:var(--ok)">✓ 可以建立连接</span>';}
 function editLink(id,presetA){var l=id?DATA.links.filter(function(x){return x.id===id;})[0]:{};l=l||{};
   if(!id&&presetA)l={a_vpc_id:presetA};
+  EDIT_LINK_ID=l.id||0;
+  var ecp={};(DATA.devices||[]).forEach(function(d){if(String(d.link_id)===String(l.id)&&d.cepe)ecp[d.cepe]=d.ip||"";});
   var cur=l.kind||"peering",kopts=LINK_PRESETS.slice();
   if(cur!=="__other"&&!LINK_PRESETS.some(function(x){return x[0]===cur;}))kopts.push([cur,kindName(cur)]);
   kopts.push(["__other","其他（手动输入）"]);
@@ -1822,80 +1937,49 @@ function editLink(id,presetA){var l=id?DATA.links.filter(function(x){return x.id
    '<div class="hintline" id="lnk_warn"></div>'+
    '<div class="grid2"><div class="field"><label>类型</label><select id="f_kind" onchange="linkKindToggle()">'+
     opt(kopts,cur)+"</select>"+
-    '<div id="f_kind_other_box" style="display:none;margin-top:6px"><input id="f_kind_other" maxlength="40" placeholder="输入互联类型，如 SD-WAN"></div></div>'+
+    '<div id="f_kind_other_box" style="display:none;margin-top:6px"><input id="f_kind_other" maxlength="40" placeholder="输入互联类型，如 SD-WAN" oninput="linkKindToggle()"></div></div>'+
+   '<div id="f_cepe_box" style="display:none">'+
+     '<div class="grid2"><div class="field"><label>A 端 CE 地址 *</label><input id="f_ace" value="'+esc(ecp.a_ce||"")+'" placeholder="192.0.2.250/30"></div>'+
+     '<div class="field"><label>A 端 PE 地址 *</label><input id="f_ape" value="'+esc(ecp.a_pe||"")+'" placeholder="192.0.2.249/30"></div></div>'+
+     '<div class="grid2"><div class="field"><label>B 端 CE 地址 *</label><input id="f_bce" value="'+esc(ecp.b_ce||"")+'" placeholder="10.0.0.3"></div>'+
+     '<div class="field"><label>B 端 PE 地址 *</label><input id="f_bpe" value="'+esc(ecp.b_pe||"")+'" placeholder="10.0.0.4"></div></div>'+
+     '<div class="hint" style="font-size:11px;color:var(--dim);margin:-4px 0 10px">类型为 VPN / CN2-1124 / 云专网 时必填：两个 VPC 各自的 CE、PE 地址（共 4 个），合法 IPv4 即可，可带 /掩码（如 192.0.2.250/30），不要求在 VPC 网段内。保存后会在「设备」台账自动建 4 台 kind=router 的 CE/PE 设备。</div>'+
+   '</div>'+
    '<div class="field"><label>带宽</label><input id="f_bw" value="'+esc(l.bandwidth||"")+'" placeholder="1000M"></div></div>'+
    '<div class="field"><label>备注</label><input id="f_notes" value="'+esc(l.notes||"")+'"></div>'+
    '<div class="hintline">保存后<b>不会</b>自动生成路由，系统也不判断两端是否配齐；需要路由请在「静态路由」页手工维护。</div>'+
    '<div class="modal-foot"><button class="ghost" onclick="closeModal()">取消</button><button class="primary" onclick="saveLink('+(id||0)+')">保存</button></div>');
-   setTimeout(lnkWarn,0);}
+   setTimeout(function(){lnkWarn();linkKindToggle();},0);}
 function linkKindToggle(){var b=document.getElementById("f_kind_other_box");if(!b)return;
-  var show=val("f_kind")==="__other";b.style.display=show?"":"none";
-  if(show){var e=document.getElementById("f_kind_other");if(e)e.focus();}}
+  var k=val("f_kind");
+  if(k==="__other")k=(val("f_kind_other")||"").trim();
+  var show=k==="__other";b.style.display=show?"":"none";
+  if(show){var e=document.getElementById("f_kind_other");if(e)e.focus();}
+  var cb=document.getElementById("f_cepe_box");
+  if(cb)cb.style.display=(k==="vpn"||k==="cn2_1124"||k==="cloud_dedicated")?"":"none";}
 function saveLink(id){var a=val("f_a"),b=val("f_b");
   var kind=val("f_kind");
   if(kind==="__other"){kind=(val("f_kind_other")||"").trim();if(!kind){alert("请填写互联类型");return;}
     if(kind.length>40){alert("互联类型不能超过 40 个字符");return;}}
   var an=(DATA.vpcs.filter(function(x){return String(x.id)===String(a);})[0]||{}).name||"";
   var bn=(DATA.vpcs.filter(function(x){return String(x.id)===String(b);})[0]||{}).name||"";
+  var ld={id:id||null,name:an+"<->"+bn,kind:kind,a_vpc_id:a,b_vpc_id:b,bandwidth:val("f_bw"),status:"active",notes:val("f_notes")};
+  if(kind==="vpn"||kind==="cn2_1124"||kind==="cloud_dedicated"){
+    ld.a_ce=val("f_ace").trim();ld.a_pe=val("f_ape").trim();ld.b_ce=val("f_bce").trim();ld.b_pe=val("f_bpe").trim();
+    var cnm={a_ce:"A 端 CE",a_pe:"A 端 PE",b_ce:"B 端 CE",b_pe:"B 端 PE"};
+    for(var ck in cnm){if(!ld[ck]){alert("请填写"+cnm[ck]+"地址（VPN / CN2-1124 / 云专网 需要 4 个 CE/PE 地址）");return;}}
+  }
   api("/api/save",{method:"POST",headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({entity:"link",data:{id:id||null,name:an+"<->"+bn,kind:kind,a_vpc_id:a,b_vpc_id:b,bandwidth:val("f_bw"),status:"active",notes:val("f_notes")}})})
+    body:JSON.stringify({entity:"link",data:ld})})
   .then(function(res){
     if(!res.ok){alert("保存失败："+(res.body.error||"未知错误"));return;}
     closeModal();
     reload().then(function(){
       if(!id)toast("互联已建立。静态路由不会自动生成，系统也不判断两端是否配齐；需要时请在「静态路由」页手工维护。","warn");
       else toast("互联已更新。","ok");
+      if(kind==="vpn"||kind==="cn2_1124"||kind==="cloud_dedicated") toast("已自动在设备台账建 4 台 CE/PE 路由器设备（kind=router）。","ok");
     });
   });}
-function autoLinkPick(vid){
-  var v=vid?DATA.vpcs.filter(function(x){return String(x.id)===String(vid);})[0]:null;
-  var scope=v?('把 <b>'+esc(v.name)+'</b> 连接到中心 HUB。'):
-    '把所有还没连到 HUB 的 VPC 一次性连到 HUB。';
-  var items=[
-    ["peering","对等连接","同地域 VPC 互通，延迟低、成本低；跨地域不可用。"],
-    ["vpn","VPN","走公网加密隧道，开通快、成本低；带宽和稳定性受公网影响。"],
-    ["cn2_1124","CN2-1124","按 CN2-1124 登记的运营商链路；带宽与开通周期以合同为准。"],
-    ["cloud_dedicated","云专网","云厂商专网接入；跨地域稳定互通，依赖云厂商产品能力。"]
-  ];
-  var body=items.map(function(it){
-    return '<button class="act" style="display:block;width:100%;text-align:left;padding:10px 12px;margin-bottom:8px" onclick="autoLink('+vid+',\''+it[0]+'\')">'+
-      '<b style="font-size:13px">'+it[1]+'</b>'+
-      '<div class="hint" style="margin-top:3px;font-size:11.5px;color:var(--dim)">'+it[2]+'</div></button>';
-  }).join("");
-  body+='<button class="act" style="display:block;width:100%;text-align:left;padding:10px 12px;margin-bottom:8px" onclick="autoLinkOther('+vid+')">'+
-    '<b style="font-size:13px">其他</b>'+
-    '<div class="hint" style="margin-top:3px;font-size:11.5px;color:var(--dim)">手动输入互联类型，例如 SD-WAN、MSTP、IPLC。</div></button>';
-  openModal('<h3>选择互联类型</h3>'+
-    '<div class="hintline" style="margin-bottom:12px">'+scope+' 选中的类型会应用到本次新建的全部互联。</div>'+
-    body+
-    '<div class="modal-foot"><button class="ghost" onclick="closeModal()">取消</button></div>');}
-function autoLinkOther(vid){
-  var v=vid?DATA.vpcs.filter(function(x){return String(x.id)===String(vid);})[0]:null;
-  var scope=v?('把 <b>'+esc(v.name)+'</b> 连接到中心 HUB。'):
-    '把所有还没连到 HUB 的 VPC 一次性连到 HUB。';
-  openModal('<h3>其他互联类型</h3>'+
-    '<div class="hintline" style="margin-bottom:12px">'+scope+' 输入的类型会应用到本次新建的全部互联。</div>'+
-    '<div class="field"><label>互联类型 *</label><input id="f_al_kind" maxlength="40" placeholder="例如 SD-WAN、MSTP、IPLC"></div>'+
-    '<div class="modal-foot"><button class="ghost" onclick="autoLinkPick('+vid+')">返回</button>'+
-    '<button class="primary" onclick="autoLinkOtherSave('+vid+')">确定</button></div>');
-  setTimeout(function(){var e=document.getElementById("f_al_kind");if(e)e.focus();},0);}
-function autoLinkOtherSave(vid){
-  var k=(val("f_al_kind")||"").trim();
-  if(!k){alert("请填写互联类型");return;}
-  if(k.length>40){alert("互联类型不能超过 40 个字符");return;}
-  autoLink(vid,k);}
-function autoLink(vid,kind){var url="/api/autolink";var body=vid?{vpc_id:vid}:{};
-  if(kind)body.kind=kind;
-  api(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}).then(function(res){
-    var b=res.body||{};
-    if(!res.ok||b.ok===false){alert("失败："+(b.error||"未知错误"));return;}
-    closeModal();
-    var c=b.created||[],s=b.skipped||[];
-    var tn=kind?kindName(kind):"";
-    var msg="✓ 新建 "+c.length+" 条互联"+(tn?"（"+tn+"）":"");
-    if(c.length)msg+="\n\n"+c.map(function(x){return "· "+x;}).join("\n");
-    if(s.length)msg+="\n\n跳过 "+s.length+" 个：\n"+s.map(function(x){return "· "+x[0]+"："+x[1];}).join("\n");
-    alert(msg);reload();});}
 function val(id){var e=document.getElementById(id);return e?e.value:"";}
 function post(url,body){api(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}).then(function(res){
   if(res.ok){closeModal();reload();}else{alert("保存失败："+(res.body.error||"未知错误"));}});}
@@ -1910,5 +1994,6 @@ document.getElementById("modalBg").addEventListener("mouseup",function(e){
   MODAL_DOWN_BG=false;});
 reload();
 </script>
+<script src="/export.js"></script>
 </body>
 </html>

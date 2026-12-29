@@ -18,7 +18,7 @@ VERSION = os.environ.get("VPC_IPAM_VERSION", "1.0.0")
 IS_MAC = sys.platform == "darwin"
 
 # 前端静态资源必须一起打进去，否则打开是白屏
-datas = [(os.path.join(ROOT, "web", "index.html"), "web")]
+datas = [(os.path.join(ROOT, "web", name), "web") for name in ("index.html", "export.js")]
 
 icon = None
 if IS_MAC:
