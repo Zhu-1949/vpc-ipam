@@ -767,12 +767,30 @@ var KINDNAME={peering:"对等连接",vpn:"VPN",cn2_1124:"CN2-1124",cloud_dedicat
 var KINDCLS={peering:1,vpn:1,cn2_1124:1,cloud_dedicated:1,dedicated_line:1,cen:1};
 var LINK_PRESETS=[["peering","对等连接"],["vpn","VPN"],["cn2_1124","CN2-1124"],["cloud_dedicated","云专网"]];
 var CEPE_LABEL={a_ce:"A 端 CE",a_pe:"A 端 PE",b_ce:"B 端 CE",b_pe:"B 端 PE"};
-function kindName(k){return KINDNAME[k]||k||"未分类";}
+function kindName(k){return Object.prototype.hasOwnProperty.call(KINDNAME,k)?KINDNAME[k]:k||"未分类";}
+function hasCepe(k){return k==="vpn"||k==="cn2_1124"||k==="cloud_dedicated";}
 function kindClass(k){return KINDCLS[k]?k:"other";}
 function kindLabel(k){var s=kindName(k);return s.length>16?s.slice(0,15)+"…":s;}
 function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}[c];});}
 function api(path,opts){return fetch(path,opts).then(function(r){return r.json().then(function(j){return {ok:r.ok,body:j};});});}
-function reload(){PATH=null;PATH_REQ++;return api("/api/data").then(function(res){DATA=res.body;render();});}
+var loadRequest=0;
+function reload(){
+  var request=++loadRequest, previous=DATA;
+  PATH=null;PATH_REQ++;
+  if(!previous)document.getElementById("main").innerHTML='<p role="status">正在加载台账…</p>';
+  return api("/api/data").then(function(res){
+    if(request!==loadRequest)return false;
+    var data=res.body;
+    if(!res.ok||!data||!data.stats||!["vpcs","subnets","devices","links","routes","issues"].every(function(k){return Array.isArray(data[k]);}))throw Error("加载失败");
+    DATA=data;render();return true;
+  }).catch(function(){
+    if(request!==loadRequest)return false;
+    DATA=previous;
+    if(previous)toast("台账刷新失败，当前显示上次加载的数据。","err");
+    else document.getElementById("main").innerHTML='<div class="card"><p role="alert">台账加载失败，请检查连接后重试。</p><button type="button" onclick="reload()">重新加载</button></div>';
+    return false;
+  });
+}
 function render(){renderStats();renderNav();var m=document.getElementById("main");
   if(TAB==="overview")m.innerHTML=viewOverview();
   else if(TAB==="vpcs")m.innerHTML=viewVpcs();
@@ -2553,7 +2571,7 @@ function saveRoute(id){
   api("/api/save",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({entity:"route",data:data})})
   .then(function(res){
     if(!res.ok){alert("保存失败："+(res.body.error||"未知错误"));return;}
-    closeModal();reload().then(function(){toast("路由已保存","ok");});
+    closeModal();reload().then(function(loaded){if(loaded)toast("路由已保存","ok");});
   });
 }
 function viewResPools(){return resCard();}
@@ -2854,7 +2872,7 @@ function linkKindToggle(){var b=document.getElementById("f_kind_other_box");if(!
   if(show)k=(val("f_kind_other")||"").trim();
   if(opening){var e=document.getElementById("f_kind_other");if(e)e.focus();}
   var cb=document.getElementById("f_cepe_box");
-  if(cb)cb.style.display=(k==="vpn"||k==="cn2_1124"||k==="cloud_dedicated")?"":"none";}
+  if(cb)cb.style.display=hasCepe(k)?"":"none";}
 function saveLink(id){var a=val("f_a"),b=val("f_b");
   var kind=val("f_kind");
   if(kind==="__other"){kind=(val("f_kind_other")||"").trim();if(!kind){alert("请填写互联类型");return;}
@@ -2862,7 +2880,7 @@ function saveLink(id){var a=val("f_a"),b=val("f_b");
   var an=(DATA.vpcs.filter(function(x){return String(x.id)===String(a);})[0]||{}).name||"";
   var bn=(DATA.vpcs.filter(function(x){return String(x.id)===String(b);})[0]||{}).name||"";
   var ld={id:id||null,name:an+"<->"+bn,kind:kind,a_vpc_id:a,b_vpc_id:b,bandwidth:val("f_bw"),status:"active",notes:val("f_notes")};
-  if(kind==="vpn"||kind==="cn2_1124"||kind==="cloud_dedicated"){
+  if(hasCepe(kind)){
     ld.a_ce=val("f_ace").trim();ld.a_pe=val("f_ape").trim();ld.b_ce=val("f_bce").trim();ld.b_pe=val("f_bpe").trim();
     var cnm={a_ce:"A 端 CE",a_pe:"A 端 PE",b_ce:"B 端 CE",b_pe:"B 端 PE"};
     for(var ck in cnm){if(!ld[ck]){alert("请填写"+cnm[ck]+"地址（VPN / CN2-1124 / 云专网 需要 4 个 CE/PE 地址）");return;}}
@@ -2872,10 +2890,11 @@ function saveLink(id){var a=val("f_a"),b=val("f_b");
   .then(function(res){
     if(!res.ok){alert("保存失败："+(res.body.error||"未知错误"));return;}
     closeModal();
-    reload().then(function(){
+    reload().then(function(loaded){
+      if(!loaded)return;
       if(!id)toast("互联已建立。静态路由不会自动生成，系统也不判断两端是否配齐；需要时请在「静态路由」页手工维护。","warn");
       else toast("互联已更新。","ok");
-      if(kind==="vpn"||kind==="cn2_1124"||kind==="cloud_dedicated") toast("已自动在设备台账建 4 台 CE/PE 路由器设备（kind=router）。","ok");
+      if(hasCepe(kind)) toast("已自动在设备台账建 4 台 CE/PE 路由器设备（kind=router）。","ok");
     });
   });}
 function val(id){var e=document.getElementById(id);return e?e.value:"";}
@@ -2951,9 +2970,10 @@ function delEntity(kind,id){
   });
 })();
 // Approved flat perspective topology. Legacy editors remain the single mutation path.
-topoHtml=function(){return '<div id="perspectiveRoot" class="perspective">'+"<div class=\"p-palette\" aria-label=\"拖放新建资源\"><button onclick=\"editVpc()\">新增 VPC</button><button onclick=\"editLink()\">新增互联</button></div><section class=\"sheet\" id=\"p-sheet\"><div class=\"tools\"><label>视角<select id=\"p-viewMode\" aria-label=\"视角\"><option value=\"single\">单 VPC</option><option value=\"global\">全局</option></select></label><div id=\"p-anchorLabel\"><span id=\"p-anchorCaption\">观察 VPC</span><button type=\"button\" id=\"p-anchor\" aria-label=\"选择观察 VPC\" aria-haspopup=\"dialog\" aria-expanded=\"false\" aria-controls=\"p-anchorPopup\"><span id=\"p-anchorText\">选择 VPC</span><span aria-hidden=\"true\">⌄</span></button></div><div class=\"spacer\"></div><button id=\"p-expandAll\" class=\"secondary\">展开当前边界</button><button id=\"p-reset\" class=\"secondary\">重新整理</button><button id=\"p-settings\">视图设置</button><select id=\"p-format\" aria-label=\"导出格式\"><option value=\"png\">PNG</option><option value=\"jpg\">JPG</option><option value=\"drawio\">draw.io</option><option value=\"vsdx\">VSDX</option></select><button id=\"p-export\" class=\"primary\">导出</button><button id=\"p-saveLayout\">保存布局</button><button id=\"p-full\">全画布</button></div>\n<div class=\"context\"><div><strong id=\"p-scopeTitle\"></strong> <span id=\"p-scopeDescription\"></span></div><div class=\"range\" id=\"p-scopeCounts\"></div></div>\n<div class=\"focusbar\" id=\"p-focusbar\" hidden><div class=\"focusintro\"><strong>线路聚焦</strong><span id=\"p-focusPair\"></span></div><div class=\"focusexit\"><span class=\"focusnote\">仅突出两端 VPC，其余淡化</span><button id=\"p-closeFocus\">退出聚焦 · 恢复视野</button></div></div><div class=\"stage\"><div class=\"viewport\" id=\"p-viewport\" tabindex=\"0\" aria-label=\"可平移缩放的网络拓扑画布\"><div id=\"p-scene\"></div></div><aside id=\"p-details\" hidden aria-label=\"节点与线路详情\"></aside></div>\n<footer><div class=\"legend\"><span><i></i>对等连接</span><span><i class=\"private\"></i>云专网</span><span><i class=\"anchor\"></i>当前观察点（非角色）</span></div><div class=\"zoom\"><button id=\"p-exitFull\" hidden>退出全画布</button><button id=\"p-back\" disabled>返回</button><button id=\"p-minus\" aria-label=\"缩小\">−</button><output id=\"p-zoomValue\">100%</output><button id=\"p-plus\" aria-label=\"放大\">＋</button><button id=\"p-fit\">适应画布</button></div></footer></section>\n<div id=\"p-anchorPopup\" hidden role=\"dialog\" aria-label=\"查找 VPC\"><div class=\"vpc-search-head\"><input id=\"p-anchorSearch\" type=\"search\" role=\"combobox\" aria-label=\"搜索 VPC 名称或 ID\" aria-autocomplete=\"list\" aria-expanded=\"false\" aria-controls=\"p-anchorResults\" placeholder=\"搜索 VPC 名称 / VPC ID\" autocomplete=\"off\" spellcheck=\"false\"></div><div id=\"p-anchorResults\" role=\"listbox\" aria-label=\"VPC 搜索结果\"></div><div id=\"p-anchorStatus\" role=\"status\" aria-live=\"polite\"></div></div><dialog id=\"p-prefs\" aria-labelledby=\"p-prefsTitle\"><header id=\"p-prefsTitle\">视图设置<button id=\"p-closePrefs\" aria-label=\"关闭设置\">×</button></header><div class=\"dialogbody\"><div class=\"formrow\"><label for=\"p-exportScope\">导出范围</label><select id=\"p-exportScope\"><option value=\"current\">当前视角的完整拓扑（不裁切到屏幕）</option><option value=\"global\">全局拓扑（全部 VPC 和互联）</option></select><p>PNG、JPG、draw.io、VSDX 使用同一完整布局；线路聚焦不会裁切导出。</p></div><div class=\"formrow\"><label for=\"p-layoutPolicy\">局部布局与全局布局</label><select id=\"p-layoutPolicy\"><option value=\"independent\">各视角独立，不覆盖全局布局</option><option value=\"shared\">共享节点位置，手动确认后才同步</option></select><p>独立布局保存在当前浏览器。共享布局仅在点击“保存布局”并明确确认后，才更新当前显示节点的全局坐标。</p></div><div class=\"formrow\"><label for=\"p-returnPolicy\">返回上一视角时</label><select id=\"p-returnPolicy\"><option value=\"restore\">恢复离开前的位置与缩放</option><option value=\"refit\">重新适应返回后的完整拓扑</option></select><p>可在画布中切换 VPC、缩放后点“返回”比较效果。</p></div><div class=\"notice\">全部 VPC 平级。观察点不是网络角色，不改变路由或中转权限。设置保存在当前浏览器。拖动、重新整理均不会自动覆盖全局坐标。</div></div><div class=\"dialogfooter\"><button id=\"p-cancelPrefs\">取消</button><button id=\"p-applyPrefs\" class=\"primary\">保存设置</button></div></dialog>\n<div id=\"p-toast\" role=\"status\" hidden></div>"+'</div>';};
+topoHtml=function(){return '<div id="perspectiveRoot" class="perspective">'+"<div class=\"p-palette\" aria-label=\"拖放新建资源\"><button onclick=\"editVpc()\">新增 VPC</button><button onclick=\"editLink()\">新增互联</button></div><section class=\"sheet\" id=\"p-sheet\"><div class=\"tools\"><label>视角<select id=\"p-viewMode\" aria-label=\"视角\"><option value=\"single\">单 VPC</option><option value=\"global\">全局</option></select></label><div id=\"p-anchorLabel\"><span id=\"p-anchorCaption\">观察 VPC</span><button type=\"button\" id=\"p-anchor\" aria-label=\"选择观察 VPC\" aria-haspopup=\"dialog\" aria-expanded=\"false\" aria-controls=\"p-anchorPopup\"><span id=\"p-anchorText\">选择 VPC</span><span aria-hidden=\"true\">⌄</span></button></div><div class=\"spacer\"></div><button id=\"p-expandAll\" class=\"secondary\">展开当前边界</button><button id=\"p-reset\" class=\"secondary\">重新整理</button><button id=\"p-settings\">视图设置</button><select id=\"p-format\" aria-label=\"导出格式\"><option value=\"png\">PNG</option><option value=\"jpg\">JPG</option><option value=\"drawio\">draw.io</option><option value=\"vsdx\">VSDX</option></select><button id=\"p-export\" class=\"primary\">导出</button><button id=\"p-saveLayout\">保存布局</button><button id=\"p-full\">全画布</button></div>\n<div class=\"context\"><div><strong id=\"p-scopeTitle\"></strong> <span id=\"p-scopeDescription\"></span></div><div class=\"range\" id=\"p-scopeCounts\"></div></div>\n<div class=\"focusbar\" id=\"p-focusbar\" hidden><div class=\"focusintro\"><strong>线路聚焦</strong><span id=\"p-focusPair\"></span></div><div class=\"focusexit\"><span class=\"focusnote\">仅突出两端 VPC，其余淡化</span><button id=\"p-closeFocus\">退出聚焦 · 恢复视野</button></div></div><div class=\"stage\"><div class=\"viewport\" id=\"p-viewport\" tabindex=\"0\" aria-label=\"可平移缩放的网络拓扑画布\"><div id=\"p-scene\"></div></div><aside id=\"p-details\" hidden aria-label=\"节点与线路详情\"></aside></div>\n<footer><div class=\"legend\"><span><i></i>其他互联</span><span><i class=\"private\"></i>云专网</span><span><i class=\"anchor\"></i>当前观察点（非角色）</span></div><div class=\"zoom\"><button id=\"p-exitFull\" hidden>退出全画布</button><button id=\"p-back\" disabled>返回</button><button id=\"p-minus\" aria-label=\"缩小\">−</button><output id=\"p-zoomValue\">100%</output><button id=\"p-plus\" aria-label=\"放大\">＋</button><button id=\"p-fit\">适应画布</button></div></footer></section>\n<div id=\"p-anchorPopup\" hidden role=\"dialog\" aria-label=\"查找 VPC\"><div class=\"vpc-search-head\"><input id=\"p-anchorSearch\" type=\"search\" role=\"combobox\" aria-label=\"搜索 VPC 名称或 ID\" aria-autocomplete=\"list\" aria-expanded=\"false\" aria-controls=\"p-anchorResults\" placeholder=\"搜索 VPC 名称 / VPC ID\" autocomplete=\"off\" spellcheck=\"false\"></div><div id=\"p-anchorResults\" role=\"listbox\" aria-label=\"VPC 搜索结果\"></div><div id=\"p-anchorStatus\" role=\"status\" aria-live=\"polite\"></div></div><dialog id=\"p-prefs\" aria-labelledby=\"p-prefsTitle\"><header id=\"p-prefsTitle\">视图设置<button id=\"p-closePrefs\" aria-label=\"关闭设置\">×</button></header><div class=\"dialogbody\"><div class=\"formrow\"><label for=\"p-exportScope\">导出范围</label><select id=\"p-exportScope\"><option value=\"current\">当前视角的完整拓扑（不裁切到屏幕）</option><option value=\"global\">全局拓扑（全部 VPC 和互联）</option></select><p>PNG、JPG、draw.io、VSDX 使用同一完整布局；线路聚焦不会裁切导出。</p></div><div class=\"formrow\"><label for=\"p-layoutPolicy\">局部布局与全局布局</label><select id=\"p-layoutPolicy\"><option value=\"independent\">各视角独立，不覆盖全局布局</option><option value=\"shared\">共享节点位置，手动确认后才同步</option></select><p>独立布局保存在当前浏览器。共享布局仅在点击“保存布局”并明确确认后，才更新当前显示节点的全局坐标。</p></div><div class=\"formrow\"><label for=\"p-returnPolicy\">返回上一视角时</label><select id=\"p-returnPolicy\"><option value=\"restore\">恢复离开前的位置与缩放</option><option value=\"refit\">重新适应返回后的完整拓扑</option></select><p>可在画布中切换 VPC、缩放后点“返回”比较效果。</p></div><div class=\"notice\">全部 VPC 平级。观察点不是网络角色，不改变路由或中转权限。设置保存在当前浏览器。拖动、重新整理均不会自动覆盖全局坐标。</div></div><div class=\"dialogfooter\"><button id=\"p-cancelPrefs\">取消</button><button id=\"p-applyPrefs\" class=\"primary\">保存设置</button></div></dialog>\n<div id=\"p-toast\" role=\"status\" hidden></div>"+'</div>';};
 const legacyPerspectivePaint=paintTopo;paintTopo=function(){if(window.perspectiveUi&&document.getElementById('perspectiveRoot')){window.perspectiveUi.refresh();return;}legacyPerspectivePaint();};
 const legacyPerspectiveRender=render;render=function(){if(window.perspectiveUi&&TAB!=='links')window.perspectiveUi.cleanup();legacyPerspectiveRender();};
+let perspectiveSavePending=false;
 bindTopo=function(){if(window.perspectiveUi)window.perspectiveUi.cleanup();const root=document.getElementById('perspectiveRoot');if(!root)return;
 const savedPrefs=readLocal('vpc-perspective-prefs',{});
 const positionStore=readLocal('vpc-perspective-layouts',{});
@@ -2984,7 +3004,7 @@ const sn=id=>DATA.subnets.filter(n=>n.vpc_id===id);
 const dv=id=>DATA.devices.filter(d=>d.vpc_id===id);
 const rr=id=>DATA.routes.filter(r=>r.vpc_id===id);
 const priv=l=>l.kind==='cloud_dedicated';
-const kind=l=>priv(l)?'云专网':l.kind==='peering'?'对等连接':l.kind;
+const kind=l=>kindName(l.kind);
 const label=l=>[kind(l),l.bandwidth].filter(Boolean).join(' · ');
 const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const sorted=ids=>[...ids].sort((a,b)=>title(a).localeCompare(title(b),'zh-CN')||a-b);
@@ -3248,7 +3268,7 @@ function linkDetailContent(l){
  let html='';
  for(const [side,id] of [['a',l.a_vpc_id],['b',l.b_vpc_id]]){
    html+='<section class="endpoint"><div class="side"><b>'+side.toUpperCase()+' 端</b><span>VPC</span></div><h3>'+esc(title(id))+'</h3>';
-   if(priv(l)){for(const role of ['ce','pe']){const device=DATA.devices.find(d=>d.link_id===l.id&&d.vpc_id===id&&d.cepe===side+'_'+role);html+='<div class="addr"><b>'+role.toUpperCase()+'</b><span class="mono">'+esc(device?.ip||'未登记')+'</span></div>';}}
+   if(hasCepe(l.kind)){for(const role of ['ce','pe']){const device=DATA.devices.find(d=>d.link_id===l.id&&d.vpc_id===id&&d.cepe===side+'_'+role);html+='<div class="addr"><b>'+role.toUpperCase()+'</b><span class="mono">'+esc(device?.ip||'未登记')+'</span></div>';}}
    else html+='<div class="mono ip">'+esc(vm.get(id).cidr)+'</div>';
    html+='</section>';
  }
@@ -3293,8 +3313,8 @@ function prepareLineGeometry(){
  let b=lineBounds(l.id);const scale=Math.min((vp.clientWidth-36)/b.width,(vp.clientHeight-32)/b.height),compact=scale<.98;
  if(compact){const horizontal=vp.clientWidth>650,cx=current.layout.w/2,cy=current.layout.h/2,a=horizontal?{x:cx-(W+112)/2,y:cy}:{x:cx,y:cy-(H+52)/2},z=horizontal?{x:cx+(W+112)/2,y:cy}:{x:cx,y:cy+(H+52)/2};lineFocus.positions=new Map([[l.a_vpc_id,a],[l.b_vpc_id,z]]);
   for(const [id,p] of lineFocus.positions){const old=current.layout.pos.get(id);$('nodes').querySelector('.node[data-id="'+id+'"]').setAttribute('transform','translate('+(p.x-old.x)+' '+(p.y-old.y)+')');}
-  const points=horizontal?[{x:a.x+W/2,y:a.y},{x:z.x-W/2,y:z.y}]:[{x:a.x,y:a.y+H/2},{x:z.x,y:z.y-H/2}],d=roundPath(points),x=(points[0].x+points[1].x)/2,y=(points[0].y+points[1].y)/2,band=priv(l)?l.bandwidth||'云专网':'对等连接';
-  edge.innerHTML='<path class="wire" d="'+d+'" fill="none" stroke="var(--focus-color)" stroke-width="3.1" '+(priv(l)?'stroke-dasharray="6 4"':'')+'/><path d="'+d+'" fill="none" stroke="transparent" stroke-width="14"/>'+rectangle(x-34,y-10,68,20,'var(--canvas)','none',4)+text(x,y+4,band,12,priv(l)?'privText':'accentText',650,'middle');
+  const points=horizontal?[{x:a.x+W/2,y:a.y},{x:z.x-W/2,y:z.y}]:[{x:a.x,y:a.y+H/2},{x:z.x,y:z.y-H/2}],d=roundPath(points),x=(points[0].x+points[1].x)/2,y=(points[0].y+points[1].y)/2,band=label(l),bandWidth=Math.max(68,Array.from(band).length*13+12);
+  edge.innerHTML='<path class="wire" d="'+d+'" fill="none" stroke="var(--focus-color)" stroke-width="3.1" '+(priv(l)?'stroke-dasharray="6 4"':'')+'/><path d="'+d+'" fill="none" stroke="transparent" stroke-width="14"/>'+rectangle(x-bandWidth/2,y-10,bandWidth,20,'var(--canvas)','none',4)+text(x,y+4,band,12,priv(l)?'privText':'accentText',650,'middle');
   const ps=[a,z],left=Math.min(...ps.map(p=>p.x-W/2))-30,right=Math.max(...ps.map(p=>p.x+W/2))+30,top=Math.min(...ps.map(p=>p.y-H/2-23))-24,bottom=Math.max(...ps.map(p=>p.y+H/2))+24;lineFocus.displayBounds={left,right,top,bottom,width:right-left,height:bottom-top};
  }
  $('nodes').querySelectorAll('.endpointBadge').forEach(el=>el.remove());
@@ -3312,7 +3332,46 @@ function paintPath(){if(!window.PATH)return;window.pathSets(window.PATH);for(con
 $('applyPrefs').onclick=()=>{const next={exportScope:$('exportScope').value,layoutPolicy:$('layoutPolicy').value,returnPolicy:$('returnPolicy').value};if(!writeLocal('vpc-perspective-prefs',next))return;Object.assign(prefs,next);$('prefs').close();endLineFocus(true);endNodeInspection(true);render();tip('设置已保存；全局坐标未改变。');};
 $('reset').onclick=()=>{endLineFocus(true);endNodeInspection(true);drafts[viewKey(state)]={};autoOnly.add(viewKey(state));state.zoom=1;state.fitAll=false;state.detail=null;render();tip('已重新整理当前视角（未保存），原有全局坐标未改变');};
 $('export').onclick=()=>window.exportTopology($('format').value,prefs.exportScope);
-$('saveLayout').onclick=async()=>{endLineFocus(true);endNodeInspection(true);if(!current?.graph.ids.size){tip('没有可保存的节点');return;}const shared=prefs.layoutPolicy==='shared'||state.view==='global',key=viewKey(state);if(!confirm(shared?'将当前显示的 '+current.graph.ids.size+' 个节点位置保存到全局布局，其他节点坐标保持不变。确认保存？':'将当前视角位置保存到本浏览器，不覆盖全局布局。确认保存？'))return;const points={};for(const [id,p] of current.layout.pos)points[id]={x:p.x-(current.layout.shiftX||0),y:p.y-(current.layout.shiftY||0)};if(shared){$('saveLayout').disabled=true;try{const res=await postJson('/api/topo/save',{positions:Object.entries(points).map(([id,p])=>({vpc_id:Number(id),...p}))});if(!res.ok)throw Error(res.body?.error||'保存失败');DATA.pos=Object.assign(DATA.pos||{},points);for(const [id,p] of Object.entries(points))TOPO.pos[id]={...p};delete drafts[key];autoOnly.delete(key);tip('当前显示节点的全局布局已保存，未显示节点保持原坐标');}catch(e){tip('布局保存失败：'+e.message);}finally{$('saveLayout').disabled=false;}}else{positionStore[key]=points;if(writeLocal('vpc-perspective-layouts',positionStore)){delete drafts[key];autoOnly.delete(key);tip('独立布局已保存到当前浏览器；全局坐标未改变');}}};
+$('saveLayout').onclick=async()=>{
+ endLineFocus(true);endNodeInspection(true);
+ if(!current?.graph.ids.size){tip('没有可保存的节点');return;}
+ const shared=prefs.layoutPolicy==='shared'||state.view==='global',key=viewKey(state);
+ if(shared&&perspectiveSavePending){tip('全局布局正在保存，请稍后再试');return;}
+ if(!confirm(shared?'将当前显示的 '+current.graph.ids.size+' 个节点位置保存到全局布局，其他节点坐标保持不变。确认保存？':'将当前显示的节点位置保存到本浏览器。确认保存？'))return;
+ const points={},bucket=drafts[key],submitted={};
+ for(const [id,p] of current.layout.pos){
+   points[id]={x:p.x-(current.layout.shiftX||0),y:p.y-(current.layout.shiftY||0)};
+   submitted[id]=bucket?.[id];
+ }
+ const button=$('saveLayout'),mounted=()=>root.isConnected&&!pickerEvents.signal.aborted;
+ if(shared){
+   perspectiveSavePending=true;button.disabled=true;
+   try{
+     const res=await postJson('/api/topo/save',{positions:Object.entries(points).map(([id,p])=>({vpc_id:Number(id),...p}))});
+     if(!res.ok)throw Error(res.body?.error||'保存失败');
+     const live=window.DATA;
+     if(live){
+       const saved=live.pos||(live.pos={});
+       for(const v of live.vpcs)if(points[v.id]){saved[v.id]=points[v.id];TOPO.pos[v.id]={...points[v.id]};}
+     }
+   }catch(e){if(mounted())tip('布局保存失败：'+e.message);return;}
+   finally{perspectiveSavePending=false;if(mounted())button.disabled=false;}
+   if(!mounted())return;
+ }else{
+   const merged={...positionStore[key],...points};
+   if(!writeLocal('vpc-perspective-layouts',{...positionStore,[key]:merged}))return;
+   positionStore[key]=merged;
+ }
+ // A reset replaces the bucket; each subsequent drag replaces just its point.
+ if(drafts[key]===bucket){
+   if(bucket)for(const id of Object.keys(points))if(bucket[id]===submitted[id])delete bucket[id];
+   autoOnly.delete(key);
+ }
+ if(viewKey(state)===key){
+   const pending=autoOnly.has(key)||Object.keys(drafts[key]||{}).length;
+   tip((shared?'当前显示节点的全局布局已保存':'独立布局已保存到当前浏览器')+(pending?'；仍有未保存的位置调整':''));
+ }
+};
 // New resources use the existing validated forms, never a separate data path.
 const palette=root.querySelector('.p-palette');palette.insertAdjacentHTML('beforeend',paletteHtml());palette.addEventListener('dragend',()=>{for(const item of palette.querySelectorAll('.picking'))item.classList.remove('picking');});
 vp.addEventListener('dragover',e=>{e.preventDefault();e.dataTransfer.dropEffect='copy';});vp.addEventListener('drop',e=>{e.preventDefault();const kind=e.dataTransfer.getData('application/vpc-kind')||e.dataTransfer.getData('text/plain')||window.PALKIND;if(kind==='__vpc__'){editVpc();return;}if(!DEVKIND[kind])return;const hit=e.target.closest('.node'),id=hit?Number(hit.dataset.id):state.anchor;if(!vm.has(id)){tip('请先新建 VPC，再拖入设备');return;}editDevice(0,{kind,vpc_id:id});});

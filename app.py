@@ -15,10 +15,13 @@ import json
 import os
 import sqlite3
 import sys
+import tempfile
 import threading
 import webbrowser
 import zipfile
+from contextlib import closing
 from datetime import datetime
+from itertools import chain
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
 from xml.etree import ElementTree as ET
@@ -168,8 +171,14 @@ def db():
 
 def _migrate_vpc_role(conn):
     """在初始化事务内重建旧表；关闭 FK 后换表，不触发关联记录的级联删除。"""
-    if "role" not in {r["name"] for r in conn.execute("PRAGMA table_info(vpcs)")}:
+    existing = {r["name"] for r in conn.execute("PRAGMA table_xinfo(vpcs)")}
+    if not existing:  # 兼容尚未支持 table_xinfo 的 SQLite。
+        existing = {r["name"] for r in conn.execute("PRAGMA table_info(vpcs)")}
+    if "role" not in existing:
         return
+    unexpected = existing.difference(FIELDS["vpc"], {"id", "created_at", "role"})
+    if unexpected:
+        raise ValueError("旧库含自定义 VPC 字段，已停止迁移：" + ", ".join(sorted(unexpected)))
     objects = conn.execute(
         "SELECT sql FROM sqlite_master WHERE tbl_name='vpcs' "
         "AND type IN ('index','trigger') AND sql IS NOT NULL").fetchall()
@@ -193,7 +202,11 @@ def _migrate_vpc_role(conn):
 
 
 def init_db(demo=False):
-    conn = db()
+    with closing(db()) as conn:
+        _init_db(conn, demo)
+
+
+def _init_db(conn, demo):
     try:
         # PRAGMA foreign_keys 在事务中切换无效，必须先关闭再开启原子升级事务。
         # 只影响当前连接；正常 API 连接始终由 db() 开启外键。
@@ -235,7 +248,6 @@ def init_db(demo=False):
         raise
     finally:
         conn.execute("PRAGMA foreign_keys=ON")
-        conn.close()
 
 
 def seed(conn):
@@ -693,6 +705,7 @@ def path_query(src_vpc_id, target):
         return {"ok": False, "error": "请选择发起方 VPC"}
     conn = db()
     try:
+        conn.execute("BEGIN")
         vpcs = [dict(x) for x in conn.execute("SELECT * FROM vpcs ORDER BY id")]
         subnets = [dict(x) for x in conn.execute("SELECT * FROM subnets ORDER BY id")]
         links = [dict(x) for x in conn.execute("SELECT * FROM links ORDER BY id")]
@@ -886,6 +899,7 @@ def ip_query(query):
         net = ipaddress.ip_network(str(ip) + "/32")
     conn = db()
     try:
+        conn.execute("BEGIN")
         vpcs = [dict(x) for x in conn.execute("SELECT * FROM vpcs ORDER BY id")]
         subnets = [dict(x) for x in conn.execute("SELECT * FROM subnets ORDER BY cidr")]
         devices = [dict(x) for x in conn.execute("SELECT * FROM devices ORDER BY id")]
@@ -1658,6 +1672,7 @@ def analyze(vpcs, subnets, links=None, devices=None, routes=None):
 def build_data():
     conn = db()
     try:
+        conn.execute("BEGIN")
         res_pools = [dict(x) for x in conn.execute("SELECT * FROM res_pools ORDER BY id")]
         vpcs = [dict(x) for x in conn.execute("SELECT * FROM vpcs ORDER BY cidr")]
         subnets = [dict(x) for x in conn.execute("SELECT * FROM subnets ORDER BY cidr")]
@@ -1980,8 +1995,12 @@ def save_entity(entity, payload):
             rid = payload.get("id")
             if rid:
                 sets = ", ".join(k + "=?" for k in data)
-                conn.execute("UPDATE " + table + " SET " + sets + " WHERE id=?",
-                             list(data.values()) + [rid])
+                if not sets:
+                    return False, "没有可更新的字段"
+                cur = conn.execute("UPDATE " + table + " SET " + sets + " WHERE id=?",
+                                   list(data.values()) + [rid])
+                if not cur.rowcount:
+                    return False, "记录不存在或已被删除"
                 new_id = rid
             else:
                 if entity == "vpc":
@@ -2225,18 +2244,23 @@ def import_csv(entity, text, dry_run=False):
     cols = IMPORT_COLS.get(entity)
     if not cols:
         return {"ok": False, "error": "不支持的导入类型", "inserted": 0, "errors": []}
-    lines = [ln for ln in str(text).replace("\r\n", "\n").replace("\r", "\n").split("\n")]
-    # 用 csv.reader 切列：导出时备注里带逗号会被引号包起来，按逗号硬切会把一列拆成两列
+    lines = io.StringIO(str(text).lstrip("\ufeff"), newline="")
     parsed = []
-    for idx, ln in enumerate(lines, 1):
-        s = ln.strip()
-        if not s or s.startswith("#"):
+    line_no = 1
+    for first in lines:
+        start_line = line_no
+        if not first.strip() or first.lstrip().startswith("#"):
+            line_no += 1
             continue
+        # reader 自行消费带引号字段中的换行，注释仅在记录起始处识别。
+        reader = csv.reader(chain((first,), lines), strict=True)
         try:
-            parts = next(csv.reader([ln]))
-        except Exception:
-            parts = ln.split(",")
-        parsed.append((idx, [p.strip() for p in parts]))
+            parts = next(reader)
+        except csv.Error as exc:
+            return {"ok": False, "inserted": 0, "skipped": 0, "dry_run": dry_run,
+                    "error": "CSV 格式错误", "errors": [{"line": start_line, "error": str(exc)}]}
+        parsed.append((start_line, [p.strip() for p in parts]))
+        line_no += reader.line_num
 
     head = None
     if parsed:
@@ -2282,18 +2306,32 @@ def import_csv(entity, text, dry_run=False):
 
     conn = db()
     try:
-        vpc_by_name = {r["name"]: r["id"] for r in conn.execute("SELECT id,name FROM vpcs")}
-        vpc_by_cidr = {}
-        for r in conn.execute("SELECT id,cidr,ext_cidr FROM vpcs"):
-            for raw in (r["cidr"], r["ext_cidr"]):
-                n = _net(raw)
-                if n:
-                    vpc_by_cidr[str(n)] = r["id"]
         inserted = 0
         skipped = []
         with WRITE_LOCK:
+            conn.execute("BEGIN IMMEDIATE")
+            vpc_by_name = {}
+            vpc_by_cidr = {}
+            if entity in ("subnet", "device"):
+                for v in conn.execute("SELECT id,name,cidr,ext_cidr FROM vpcs"):
+                    vpc_by_name[v["name"]] = v["id"]
+                    for raw in (v["cidr"], v["ext_cidr"]):
+                        net = _net(raw)
+                        if net is not None:
+                            vpc_by_cidr.setdefault(str(net), set()).add(v["id"])
             for line_no, row in rows:
                 payload = dict(row)
+                if entity in ("subnet", "device"):
+                    ref = payload.pop("vpc", "")
+                    vid = vpc_by_name.get(ref)
+                    if vid is None:
+                        candidates = vpc_by_cidr.get(str(_net(ref)), set())
+                        if len(candidates) != 1:
+                            reason = "网段对应多个 VPC，请填写唯一 VPC 名称: " if candidates else "找不到 VPC: "
+                            errors.append({"line": line_no, "error": reason + ref})
+                            continue
+                        vid = next(iter(candidates))
+                    payload["vpc_id"] = vid
                 if entity == "vpc":
                     if not str(payload.get("name") or "").strip():
                         errors.append({"line": line_no, "error": "名称为空"})
@@ -2320,28 +2358,10 @@ def import_csv(entity, text, dry_run=False):
                     payload.setdefault("status", "active")
                     payload["status"] = payload.get("status") or "active"
                 elif entity == "subnet":
-                    ref = payload.pop("vpc", "")
-                    vid = vpc_by_name.get(ref)
-                    if vid is None:
-                        rn = _net(ref)
-                        vid = vpc_by_cidr.get(str(rn)) if rn else None
-                    if vid is None:
-                        errors.append({"line": line_no, "error": "找不到 VPC: " + ref})
-                        continue
-                    payload["vpc_id"] = vid
                     if _net(payload.get("cidr")) is None:
                         errors.append({"line": line_no, "error": "网段非法: " + str(payload.get("cidr"))})
                         continue
                 elif entity == "device":
-                    ref = payload.pop("vpc", "")
-                    vid = vpc_by_name.get(ref)
-                    if vid is None:
-                        rn = _net(ref)
-                        vid = vpc_by_cidr.get(str(rn)) if rn else None
-                    if vid is None:
-                        errors.append({"line": line_no, "error": "找不到 VPC: " + ref})
-                        continue
-                    payload["vpc_id"] = vid
                     if not conn.execute("SELECT COUNT(*) c FROM subnets WHERE vpc_id=?",
                                         (vid,)).fetchone()["c"]:
                         errors.append({"line": line_no, "error": "该 VPC 还没有子网，不能导入设备"})
@@ -2407,7 +2427,9 @@ def delete_entity(entity, rid):
     conn = db()
     try:
         with WRITE_LOCK:
-            conn.execute("DELETE FROM " + table + " WHERE id=?", (rid,))
+            cur = conn.execute("DELETE FROM " + table + " WHERE id=?", (rid,))
+            if not cur.rowcount:
+                return False, "记录不存在或已被删除"
             conn.commit()
         return True, None
     finally:
@@ -2435,17 +2457,18 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _body(self, limit=None):
-        n = int(self.headers.get("Content-Length") or 0)
+        length = self.headers.get('Content-Length', '0')
+        if not length.isascii() or not length.isdecimal():
+            raise ValueError('请求体长度无效')
+        n = int(length)
+        if n > (limit or MAX_BODY):
+            return None
         if not n:
             return {}
-        # 请求体上限：这是单机台账，正常提交都在几十 KB 量级，
-        # 放开 Content-Length 会让一个 2GB 的 body 直接把内存吃光。
-        if n < 0 or n > (limit or MAX_BODY):
-            return None
-        try:
-            return json.loads(self.rfile.read(n).decode("utf-8") or "{}")
-        except Exception:
-            return {}
+        payload = json.loads(self.rfile.read(n).decode('utf-8'))
+        if not isinstance(payload, dict):
+            raise ValueError('请求必须是 JSON 对象')
+        return payload
 
     def _cross_site(self):
         """判断是不是别的站点发来的写请求（CSRF）。
@@ -2501,7 +2524,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(403, {"ok": False,
                                     "error": "拒绝跨站请求：本服务没有鉴权，只接受本机页面发起的写操作"})
         limit = MAX_EXPORT_BODY if u.path == "/api/topo/export" else MAX_BODY
-        body = self._body(limit)
+        try:
+            body = self._body(limit)
+        except (UnicodeError, ValueError):
+            return self._send(400, {"ok": False, "error": "请求体长度或 JSON 对象无效"})
         if body is None:
             return self._send(413, {"ok": False, "error": "请求体过大（上限 " + str(limit) + " 字节）"})
         if not isinstance(body, dict):
@@ -2632,8 +2658,12 @@ def _fatal(msg):
 
     设了 VPC_IPAM_NO_DIALOG=1 就不弹窗，只写 stderr：CI / 无桌面环境里
     原生弹窗会永久阻塞，进程看起来"启动了但打不开"。"""
-    sys.stderr.write(msg + "\n")
-    sys.stderr.flush()
+    _log(msg)
+    if sys.stderr is not None:
+        try:
+            print(msg, file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass
     if os.environ.get("VPC_IPAM_NO_DIALOG"):
         return
     try:
@@ -2652,7 +2682,38 @@ def _fatal(msg):
             return
     except Exception:
         pass
-    sys.stderr.write(msg + "\n")
+
+
+def _reset_existing_db():
+    """先验证演示库和独立快照，再由 SQLite 事务替换内容，原路径始终指向同一文件。"""
+    with closing(sqlite3.connect(":memory:")) as demo, closing(db()) as current:
+        demo.row_factory = sqlite3.Row
+        _init_db(demo, True)
+        current.execute("PRAGMA busy_timeout=0")
+        current.execute("PRAGMA locking_mode=EXCLUSIVE")
+        try:
+            current.execute("BEGIN EXCLUSIVE")
+        except sqlite3.OperationalError as exc:
+            raise ValueError("无法独占数据库，请先关闭使用它的程序：" + str(exc)) from exc
+        # EXCLUSIVE 模式在提交后仍持有锁；backup() 要求连接不在写事务内。
+        current.commit()
+        if current.execute("PRAGMA journal_mode").fetchone()[0] not in ("delete", "persist", "truncate"):
+            raise ValueError("当前日志模式不支持原地重置；请使用独立的 VPC_IPAM_DB 路径创建演示库")
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        fd, backup_path = tempfile.mkstemp(prefix=os.path.basename(DB_PATH) + ".bak-" + stamp + "-",
+                                           dir=os.path.dirname(os.path.abspath(DB_PATH)))
+        os.close(fd)
+        try:
+            with closing(sqlite3.connect(backup_path)) as backup:
+                current.backup(backup)
+                if backup.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                    raise ValueError("旧库备份完整性校验失败，已停止重置")
+        except Exception:
+            os.remove(backup_path)
+            raise
+        _log("--reset 前已备份旧库 -> " + backup_path)
+        _say("已备份旧数据库: " + backup_path)
+        demo.backup(current)
 
 
 def _bind_server(host, want_port, tries=20):
@@ -2672,7 +2733,7 @@ def main():
     ap = argparse.ArgumentParser(description="vpc-ipam —— VPC 地址与互联拓扑台账")
     ap.add_argument("--port", type=int, default=8848)
     ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--reset", action="store_true", help="删除现有数据库后重建演示数据")
+    ap.add_argument("--reset", action="store_true", help="先备份已有数据库，再重建演示数据")
     ap.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
     args = ap.parse_args()
 
@@ -2688,21 +2749,11 @@ def main():
             _fatal("无法创建数据目录：\n" + str(e) + "\n\n路径：" + db_dir)
             return 1
 
-    if args.reset and os.path.exists(DB_PATH):
-        # 关键安全改动：--reset 绝不再直接删除，先把现有库改名备份
-        # 事故背景：一次漏设 VPC_IPAM_DB 的 --reset 直接抹掉了真实台账，且无任何备份
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        bak = DB_PATH + ".bak-" + stamp
-        try:
-            os.replace(DB_PATH, bak)
-            _log("--reset 前已备份旧库 -> " + bak)
-            _say("已备份旧数据库: " + bak)
-        except Exception as e:
-            _fatal("--reset 需要先备份旧库，但备份失败：\n" + str(e) + "\n\n路径：" + DB_PATH)
-            return 1
-
     try:
-        init_db(demo=args.reset)
+        if args.reset and os.path.exists(DB_PATH):
+            _reset_existing_db()
+        else:
+            init_db(demo=args.reset)
     except Exception as e:
         _fatal("数据库初始化失败：\n" + str(e) + "\n\n路径：" + DB_PATH)
         return 1
