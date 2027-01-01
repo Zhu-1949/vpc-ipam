@@ -24,8 +24,8 @@ from urllib.parse import parse_qs, quote, urlparse
 from xml.etree import ElementTree as ET
 
 APP_NAME = "vpc-ipam"
-# 打包时由 PyInstaller 通过 VPC_IPAM_VERSION 注入；源码运行时是开发版本号
-VERSION = os.environ.get("VPC_IPAM_VERSION", "dev")
+# 默认值随发布版本更新；运行时可通过 VPC_IPAM_VERSION 显式覆盖。
+VERSION = os.environ.get("VPC_IPAM_VERSION", "1.3.0")
 
 # 打包成单文件 exe / .app 后，PyInstaller 会把资源解压到临时目录（退出即删），
 # 所以「程序资源」和「用户数据」必须分开定位，否则用户关掉程序数据就静默丢了。
@@ -75,7 +75,6 @@ CREATE TABLE IF NOT EXISTS vpcs (
   region     TEXT NOT NULL DEFAULT '',
   tenant     TEXT NOT NULL DEFAULT '',
   env        TEXT NOT NULL DEFAULT 'prod',
-  role       TEXT NOT NULL DEFAULT 'spoke',
   transit    INTEGER NOT NULL DEFAULT 0,
   cloud      TEXT NOT NULL DEFAULT '',
   cloud_id   TEXT NOT NULL DEFAULT '',
@@ -144,7 +143,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_routes_dest ON routes(vpc_id,dest_cidr);
 """
 
 FIELDS = {
-    "vpc":    ["name", "cidr", "ext_cidr", "routing_domain", "region", "tenant", "env", "role", "transit", "cloud",
+    "vpc":    ["name", "cidr", "ext_cidr", "routing_domain", "region", "tenant", "env", "transit", "cloud",
                "cloud_id", "status", "res_pool_id", "notes"],
     "res_pool": ["name", "notes"],
     "subnet": ["vpc_id", "name", "cidr", "az", "purpose", "notes"],
@@ -167,10 +166,39 @@ def db():
     return conn
 
 
+def _migrate_vpc_role(conn):
+    """在初始化事务内重建旧表；关闭 FK 后换表，不触发关联记录的级联删除。"""
+    if "role" not in {r["name"] for r in conn.execute("PRAGMA table_info(vpcs)")}:
+        return
+    objects = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE tbl_name='vpcs' "
+        "AND type IN ('index','trigger') AND sql IS NOT NULL").fetchall()
+    old_seq = conn.execute("SELECT seq FROM sqlite_sequence WHERE name='vpcs'").fetchone()
+    # 使用与新库相同的定义，避免依赖 SQLite 新版本的 DROP COLUMN。
+    definition = SCHEMA.split("CREATE TABLE IF NOT EXISTS vpcs (", 1)[1].split(
+        "CREATE TABLE IF NOT EXISTS subnets (", 1)[0]
+    conn.execute("CREATE TABLE vpcs_without_role (" + definition)
+    columns = ",".join(["id"] + FIELDS["vpc"] + ["created_at"])
+    conn.execute("INSERT INTO vpcs_without_role (" + columns + ") SELECT " + columns + " FROM vpcs")
+    conn.execute("DROP TABLE vpcs")
+    conn.execute("ALTER TABLE vpcs_without_role RENAME TO vpcs")
+    for obj in objects:
+        conn.execute(obj["sql"])
+    # 显式插入只会恢复当前最大 ID；还必须保全已删除记录留下的高水位。
+    if old_seq is not None:
+        cur = conn.execute("UPDATE sqlite_sequence SET seq=MAX(seq,?) WHERE name='vpcs'",
+                           (old_seq["seq"],))
+        if not cur.rowcount:
+            conn.execute("INSERT INTO sqlite_sequence(name,seq) VALUES('vpcs',?)", (old_seq["seq"],))
+
+
 def init_db(demo=False):
     conn = db()
     try:
-        conn.executescript(SCHEMA)
+        # PRAGMA foreign_keys 在事务中切换无效，必须先关闭再开启原子升级事务。
+        # 只影响当前连接；正常 API 连接始终由 db() 开启外键。
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
         # 老库平滑升级：补 transit 列（SQLite 不支持 ADD COLUMN IF NOT EXISTS）
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(vpcs)")}
         need_res = "res_pool_id" not in cols
@@ -182,44 +210,49 @@ def init_db(demo=False):
             conn.execute("ALTER TABLE vpcs ADD COLUMN routing_domain TEXT NOT NULL DEFAULT ''")
         if need_res:
             conn.execute("ALTER TABLE vpcs ADD COLUMN res_pool_id INTEGER REFERENCES res_pools(id) ON DELETE SET NULL")
+        _migrate_vpc_role(conn)
         dcols = {row["name"] for row in conn.execute("PRAGMA table_info(devices)")}
         if "link_id" not in dcols:
             conn.execute("ALTER TABLE devices ADD COLUMN link_id INTEGER REFERENCES links(id) ON DELETE CASCADE")
         if "cepe" not in dcols:
             conn.execute("ALTER TABLE devices ADD COLUMN cepe TEXT NOT NULL DEFAULT ''")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_devices_link ON devices(link_id)")
-        conn.commit()
         # 首次启动空库；只为显式演示和旧库迁移准备默认资源池。
         if (demo or (need_res and conn.execute("SELECT 1 FROM vpcs LIMIT 1").fetchone())) and conn.execute("SELECT COUNT(*) c FROM res_pools").fetchone()["c"] == 0:
             for nm, note in (("上海4", "默认资源池"), ("苏州", ""), ("内蒙3", "")):
                 conn.execute("INSERT INTO res_pools(name,notes) VALUES(?,?)", (nm, note))
-            conn.commit()
         # 老库升级：已有 VPC 统一落到上海4，避免出现「资源池未归属」
         if need_res:
             conn.execute("UPDATE vpcs SET res_pool_id=(SELECT id FROM res_pools WHERE name='上海4') "
                          "WHERE res_pool_id IS NULL")
-            conn.commit()
         if demo and not conn.execute("SELECT 1 FROM vpcs LIMIT 1").fetchone():
             seed(conn)
+        if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
+            raise sqlite3.IntegrityError("数据库升级失败：存在无效的外键关联，已回滚")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
+        conn.execute("PRAGMA foreign_keys=ON")
         conn.close()
 
 
 def seed(conn):
     now = datetime.now().strftime("%Y-%m-%d %H:%M")
     vpcs = [
-        ("sec-hub-01",  "10.0.0.0/20",  "华东1", "安全中心", "prod", "hub",   "aliyun", "vpc-hub-01", "核心安全 VPC，东西向引流；作为中转节点", 1),
-        ("biz-a-prod",  "10.0.16.0/20", "华东1", "业务A",    "prod", "spoke", "aliyun", "vpc-a-prod", "业务A 生产", 0),
-        ("biz-b-prod",  "10.0.32.0/20", "华东1", "业务B",    "prod", "spoke", "aliyun", "vpc-b-prod", "业务B 生产", 0),
-        ("biz-a-test",  "10.0.48.0/20", "华东1", "业务A",    "test", "spoke", "aliyun", "vpc-a-test", "业务A 测试", 0),
-        ("app-c-prod",  "10.1.0.0/20",  "华东2", "业务C",    "prod", "spoke", "aliyun", "vpc-c-prod", "跨地域，走云专网", 0),
-        ("bigdata-d",   "10.2.0.0/20",  "华北2", "数据",     "prod", "spoke", "aliyun", "vpc-d-prod", "", 0),
+        ("sec-hub-01",  "10.0.0.0/20",  "华东1", "安全中心", "prod", "aliyun", "vpc-hub-01", "核心安全 VPC，东西向引流；作为中转节点", 1),
+        ("biz-a-prod",  "10.0.16.0/20", "华东1", "业务A",    "prod", "aliyun", "vpc-a-prod", "业务A 生产", 0),
+        ("biz-b-prod",  "10.0.32.0/20", "华东1", "业务B",    "prod", "aliyun", "vpc-b-prod", "业务B 生产", 0),
+        ("biz-a-test",  "10.0.48.0/20", "华东1", "业务A",    "test", "aliyun", "vpc-a-test", "业务A 测试", 0),
+        ("app-c-prod",  "10.1.0.0/20",  "华东2", "业务C",    "prod", "aliyun", "vpc-c-prod", "跨地域，走云专网", 0),
+        ("bigdata-d",   "10.2.0.0/20",  "华北2", "数据",     "prod", "aliyun", "vpc-d-prod", "", 0),
     ]
     for v in vpcs:
         conn.execute(
-            "INSERT INTO vpcs(name,cidr,region,tenant,env,role,cloud,cloud_id,status,notes,transit,created_at)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-            (v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], "active", v[8], v[9], now))
+            "INSERT INTO vpcs(name,cidr,region,tenant,env,cloud,cloud_id,status,notes,transit,created_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (v[0], v[1], v[2], v[3], v[4], v[5], v[6], "active", v[7], v[8], now))
     conn.execute("UPDATE vpcs SET res_pool_id=(SELECT id FROM res_pools WHERE name='上海4') "
                  "WHERE res_pool_id IS NULL")
     subs = [
@@ -294,7 +327,6 @@ def seed(conn):
     ]:
         lrow = conn.execute("SELECT id,a_vpc_id,b_vpc_id FROM links WHERE name=?", (lname,)).fetchone()
         _sync_cepe_devices(conn, lrow["id"], lrow["a_vpc_id"], lrow["b_vpc_id"], addrs)
-    conn.commit()
 
 
 def _net(cidr):
@@ -879,13 +911,13 @@ def ip_query(query):
     # —— 1) VPC 主/扩展网段：包含、被包含、部分重叠都列出来 ——
     vpc_hits = []
     for v in vpcs:
-        for role, raw_c in (("主网段", v.get("cidr")), ("扩展网段", v.get("ext_cidr"))):
+        for cidr_role, raw_c in (("主网段", v.get("cidr")), ("扩展网段", v.get("ext_cidr"))):
             n = match_network(raw_c)
             if n is None:
                 continue
             kind = "contain" if net.subnet_of(n) else "inside"
             vpc_hits.append({"vpc_id": v["id"], "vpc_name": v.get("name", ""),
-                             "role": v.get("role", ""), "cidr_role": role,
+                             "cidr_role": cidr_role,
                              "cidr": str(n), "kind": kind})
     # —— 2) 子网 ——
     sub_hits = []
@@ -1025,11 +1057,14 @@ def topo_export(body):
     nodes, edges = desc["nodes"], desc["edges"]
     if not isinstance(nodes, list) or not isinstance(edges, list) or not nodes or min(width,height)<=0 or len(nodes)+len(edges)>30000:
         raise ValueError("画布为空或图元过多")
-    ids = {}
+    ids, vertex_bounds = {}, {}
     for i, n in enumerate(nodes, 2):
         if not isinstance(n, dict) or n["id"] in ids:
             raise ValueError("节点无效或重复")
         ids[n["id"]] = str(i)
+        vertex_bounds[n["id"]] = tuple(number(n[k]) for k in ("x", "y", "w", "h"))
+        if min(vertex_bounds[n["id"]][2:]) <= 0:
+            raise ValueError("图元尺寸无效")
     def xml(root):
         return ET.tostring(root, encoding="utf-8", xml_declaration=True)
     sub = ET.SubElement
@@ -1045,27 +1080,28 @@ def topo_export(body):
     def cells(parent, **values):
         for key, val in values.items():
             sub(parent,"Cell",N=key,V=str(val))
-    def shape(idx,x,y,w,h,fill,line,ink,label,size,edge=False,center=False):
+    def shape(idx,x,y,w,h,fill,line,ink,label,size,edge=False,center=False,polyline=None,dashed=False,label_pos=None):
         # Visio 使用英寸，原点在左下。连线采用局部坐标和旋转角。
         x,y,w,h = x/96,(height-y)/96,w/96,-h/96
         cx,cy = x+w/2,y+h/2
         s = sub(shapes,"Shape",ID=str(idx),Type="Shape",NameU="Shape."+str(idx))
-        if edge:
+        if edge and polyline is None:
             cells(s,BeginX=x,BeginY=y,EndX=x+w,EndY=y+h,Angle=math.atan2(h,w))
             w,h = math.hypot(w,h),0
         else:
             h = -h
         cells(s,PinX=cx,PinY=cy,Width=w,Height=h,LocPinX=w/2,LocPinY=h/2,
-              FillForegnd=fill,FillPattern=int(not edge),LineColor=line,LinePattern=1,
+              FillForegnd=fill,FillPattern=int(not edge),LineColor=line,LinePattern=2 if dashed else 1,
               LineWeight=0.014,VerticalAlign=1 if edge or center else 0,TopMargin=0.035)
         if label:
             cells(sub(sub(s,"Section",N="Character"),"Row",IX="0"),Color=ink,Size=size/96)
             cells(sub(sub(s,"Section",N="Paragraph"),"Row",IX="0"),HorzAlign=1)
             if edge:
-                cells(s,TxtWidth=max(w,1.5),TxtHeight=0.24,TxtPinX=w/2,TxtPinY=0.13,TxtLocPinX=max(w,1.5)/2,TxtLocPinY=0.12)
+                label_x, label_y = label_pos if label_pos is not None else (w/2, 0.13)
+                cells(s,TxtWidth=max(w,1.5),TxtHeight=0.24,TxtPinX=label_x,TxtPinY=label_y,TxtLocPinX=max(w,1.5)/2,TxtLocPinY=0.12)
         geo=sub(s,"Section",N="Geometry",IX="0")
         cells(geo,NoFill=int(edge),NoLine=0)
-        points=[(0,0),(w,0)]
+        points=polyline if polyline is not None else [(0,0),(w,0)]
         if not edge:
             points.extend([(w,h),(0,h),(0,0)])
         for j,(u,v) in enumerate(points,1):
@@ -1079,13 +1115,58 @@ def topo_export(body):
         a,b=ids[e["source"]],ids[e["target"]]
         line=color(e["strokeColor"])
         label=str(e.get("label", ""))
-        x,y,u,v=(number(e[k]) for k in ("x1","y1","x2","y2"))
-        if u<x:
-            x,y,u,v=u,v,x,y
-        shape(i,x,y,u-x,v-y,bg,line,line,label,10,True)
-        style=f"endArrow=none;strokeColor={line};fontColor={line};labelBackgroundColor={bg};html=0;"
-        c=sub(root,"mxCell",id=str(i),parent="1",edge="1",source=a,target=b,value=label,style=style)
-        sub(c,"mxGeometry",{"as":"geometry","relative":"1"})
+        raw_points = e.get("points")
+        dashed = e.get("dashed") is True
+        style = f"endArrow=none;strokeColor={line};fontColor={line};labelBackgroundColor={bg};html=0;"
+        if dashed:
+            style += "dashed=1;"
+        if raw_points is None:
+            x, y, u, v = (number(e[k]) for k in ("x1", "y1", "x2", "y2"))
+            if u < x:
+                x, y, u, v = u, v, x, y
+            shape(i, x, y, u-x, v-y, bg, line, line, label, 10, True, dashed=dashed)
+            c = sub(root, "mxCell", id=str(i), parent="1", edge="1", source=a, target=b, value=label, style=style)
+            sub(c, "mxGeometry", {"as":"geometry", "relative":"1"})
+            continue
+        if (not isinstance(raw_points, list) or not 2 <= len(raw_points) <= 1000 or
+                any(not isinstance(point, dict) for point in raw_points)):
+            raise ValueError("折线路径格式有误")
+        points = [(number(point["x"]), number(point["y"])) for point in raw_points]
+        xs, ys = zip(*points)
+        left, top, bottom = min(xs), min(ys), max(ys)
+        geom = [((x-left)/96, (bottom-y)/96) for x, y in points]
+        label_center = None
+        if label and e.get("labelX") is not None and e.get("labelY") is not None:
+            label_center = (number(e["labelX"]), number(e["labelY"]))
+        label_pos = None if label_center is None else ((label_center[0]-left)/96, (bottom-label_center[1])/96)
+        shape(i, left, top, max(max(xs)-left, 1), max(bottom-top, 1), bg, line, line,
+              label, 10, True, polyline=geom, dashed=dashed, label_pos=label_pos)
+
+        # Keep the waypoints and attach both ends to the corresponding VPC shapes.
+        style += "noEdgeStyle=1;rounded=1;exitPerimeter=0;entryPerimeter=0;"
+        for key, point, node_id in (("exit", points[0], e["source"]),
+                                    ("entry", points[-1], e["target"])):
+            x, y, w, h = vertex_bounds[node_id]
+            px, py = point
+            style += f"{key}X={(px-x)/w:.6f};{key}Y={(py-y)/h:.6f};"
+        c = sub(root, "mxCell", id=str(i), parent="1", edge="1", source=a, target=b, value=label, style=style)
+        mx_geometry = sub(c, "mxGeometry", {"as":"geometry", "relative":"1"})
+        if label_center is not None:
+            segments = list(zip(points, points[1:]))
+            lengths = [math.hypot(bx-ax, by-ay) for (ax, ay), (bx, by) in segments]
+            remaining = sum(lengths) / 2
+            mid_x, mid_y = points[0]
+            for ((ax, ay), (bx, by)), length in zip(segments, lengths):
+                if length and remaining <= length:
+                    mid_x = ax + (bx-ax) * remaining / length
+                    mid_y = ay + (by-ay) * remaining / length
+                    break
+                remaining -= length
+            sub(mx_geometry, "mxPoint", {"as":"offset"}, x=str(label_center[0]-mid_x), y=str(label_center[1]-mid_y))
+        if len(points) > 2:
+            waypoints = sub(mx_geometry, "Array", {"as":"points"})
+            for x, y in points[1:-1]:
+                sub(waypoints, "mxPoint", x=str(x), y=str(y))
     for n in nodes:
         idx=ids[n["id"]]
         x,y,w,h=(number(n[k]) for k in ("x","y","w","h"))
@@ -1335,25 +1416,14 @@ def analyze(vpcs, subnets, links=None, devices=None, routes=None):
             issues.append(dict(severity="error", code="LINK_DANGLING", entity="link", ref=l["id"],
                                title="互联关系指向了不存在的 VPC",
                                detail=l.get("name", "") + " 的某一端 VPC 已被删除"))
-    # 连通性：VPC 之间可以自由互联，不要求每个都直连 hub。
-    # 所以这里不预设任何结构，只回答两个客观问题：网络被切成几个互不相通的连通域？每个连通域里有没有安全中心？
+    # 连通性只检查客观连接关系，不预设中心或边缘角色。
     for v in vpcs:
         if not deg.get(v["id"]):
             issues.append(dict(severity="warn", code="VPC_ISOLATED", entity="vpc", ref=v["id"],
                                title="VPC " + v["name"] + " 没有任何互联关系",
                                detail="这个 VPC 目前是孤岛，和任何 VPC 都不通"))
-    hub_ids = set(v["id"] for v in vpcs if v.get("role") == "hub")
     named = {v["id"]: v["name"] for v in vpcs}
     multi = [g for g in groups if len(g) > 1]
-    # 只有企业确实启用了"中心 VPC"这个概念时才检查，否则纯扁平组网不该被报警
-    if hub_ids:
-        for g in multi:
-            if not (set(g) & hub_ids):
-                issues.append(dict(severity="warn", code="GROUP_NO_HUB", entity="vpc", ref=g[0],
-                                   title="有 " + str(len(g)) + " 个 VPC 的连通域里没有安全中心",
-                                   detail="、".join(named[i] for i in g) +
-                                          " 彼此互通，但这个域内没有角色为中心 HUB 的 VPC，"
-                                          "东西向流量不经过安全 VPC"))
     if len(multi) > 1:
         issues.append(dict(severity="warn", code="NETWORK_FRAGMENTED", entity="vpc", ref=multi[0][0],
                            title="网络被切成 " + str(len(multi)) + " 个互不相通的连通域",
@@ -1638,10 +1708,10 @@ def csv_export(what):
     w = _SafeWriter(buf)
     vm = {v["id"]: v["name"] for v in data["vpcs"]}
     if what == "vpcs":
-        w.writerow(["名称", "主网段", "地域", "租户", "环境", "角色", "允许中转", "云厂商",
+        w.writerow(["名称", "主网段", "地域", "租户", "环境", "允许中转", "云厂商",
                     "云上 VPC ID", "状态", "备注", "扩展网段", "路由域"])
         for v in data["vpcs"]:
-            w.writerow([v["name"], v["cidr"], v["region"], v["tenant"], v["env"], v["role"],
+            w.writerow([v["name"], v["cidr"], v["region"], v["tenant"], v["env"],
                         1 if v.get("transit") else 0,
                         v["cloud"], v["cloud_id"], v["status"], v["notes"], v.get("ext_cidr", ""),
                         v.get("routing_domain", "")])
@@ -1936,7 +2006,7 @@ def save_entity(entity, payload):
 
 # 没有表头时按这个顺序逐列取；有表头时按表头列名取（见 import_csv）
 IMPORT_COLS = {
-    "vpc":    ["name", "cidr", "region", "tenant", "env", "role", "transit", "cloud", "cloud_id",
+    "vpc":    ["name", "cidr", "region", "tenant", "env", "transit", "cloud", "cloud_id",
                "notes", "ext_cidr", "routing_domain", "status"],
     "subnet": ["vpc", "name", "cidr", "az", "purpose", "notes"],
     "device": ["name", "kind", "vpc", "subnet", "ip", "model", "status", "notes", "dx", "dy"],
@@ -1948,7 +2018,7 @@ IMPORT_ALIAS = {
     "subnet": "subnet", "subnet_name": "subnet", "cidr": "cidr",
     "kind": "kind", "ip": "ip", "model": "model", "status": "status",
     "notes": "notes", "note": "notes", "az": "az", "purpose": "purpose",
-    "region": "region", "tenant": "tenant", "env": "env", "role": "role",
+    "region": "region", "tenant": "tenant", "env": "env",
     "cloud": "cloud", "cloud_id": "cloud_id", "ext_cidr": "ext_cidr",
     "routing_domain": "routing_domain", "dx": "dx", "dy": "dy",
     "transit": "transit", "allow_transit": "transit",
@@ -1959,7 +2029,7 @@ IMPORT_ALIAS = {
 IMPORT_ALIAS_CN = {
     "名称": "name", "名字": "name", "主网段": "cidr", "网段": "cidr",
     "地域": "region", "区域": "region", "租户": "tenant", "环境": "env",
-    "角色": "role", "允许中转": "transit", "中转": "transit",
+    "允许中转": "transit", "中转": "transit",
     "云厂商": "cloud", "云上vpcid": "cloud_id", "云上vpc": "cloud_id",
     "备注": "notes", "说明": "notes", "扩展网段": "ext_cidr",
     "路由域": "routing_domain", "可用区": "az", "用途": "purpose",
@@ -1983,7 +2053,7 @@ for _k, _v in list(IMPORT_ALIAS.items()) + list(IMPORT_ALIAS_CN.items()):
 # ── 导入模板 ────────────────────────────────────────────────────────────────
 # 模板列顺序。比 IMPORT_COLS 少 dx/dy 这种拓扑私有字段，人能直接填。
 TEMPLATE_HEADS = {
-    "vpc": ["名称", "主网段", "地域", "租户", "环境", "角色", "允许中转", "云厂商",
+    "vpc": ["名称", "主网段", "地域", "租户", "环境", "允许中转", "云厂商",
             "云上 VPC ID", "备注", "扩展网段", "路由域"],
     "subnet": ["VPC", "名称", "网段", "可用区", "用途", "备注"],
     "device": ["名称", "类型", "VPC", "子网", "IP", "型号", "状态", "备注"],
@@ -1992,7 +2062,7 @@ TEMPLATE_HEADS = {
 # 示例行必须用 # 注释掉：导入器会跳过 # 开头的行。
 # 旧版弹窗把示例行预填进文本框，用户直接点「导入」会真的建出一个 biz-e-prod。
 TEMPLATE_DEMO = {
-    "vpc": "biz-e-prod,10.0.144.0/20,华东1,业务E,prod,spoke,0,aliyun,vpc-xxxxxx,新业务E生产,10.1.144.0/20,",
+    "vpc": "biz-e-prod,10.0.144.0/20,华东1,业务E,prod,0,aliyun,vpc-xxxxxx,新业务E生产,10.1.144.0/20,",
     "subnet": "biz-e-prod,web,10.0.144.0/24,az1,应用层,",
     "device": "sw-e-01,switch,biz-e-prod,web,10.0.144.10,S5560,active,接入交换机",
 }
@@ -2000,7 +2070,7 @@ TEMPLATE_DEMO = {
 TEMPLATE_TIPS = {
     "vpc": [
         "一行一个 VPC。「名称」和「主网段」必填，主网段直接写边界网段，如 10.0.144.0/20。",
-        "「角色」填 hub 或 spoke（spoke 就是普通 VPC，不强制连 hub）；「环境」填 prod / test / dev。",
+        "「环境」填 prod / test / dev；所有 VPC 平等，不区分中心或边缘。",
         "「允许中转」填 1 表示允许作为中转；「扩展网段」可选，没有就留空。",
         "「路由域」可选，留空为 default；不同域表示 NAT / VRF 隔离。",
         "「云厂商」可填 aliyun / tencent / aws / huawei / idc；「云上 VPC ID」是云上 VPC 的实例 ID。",
@@ -2193,6 +2263,16 @@ def import_csv(entity, text, dry_run=False):
                 if canon and i < len(parts):
                     row[canon] = parts[i]
         else:
+            if entity == "vpc" and len(parts) > 5:
+                # 旧版无表头的第六列是角色，只消费后丢弃；当前第六列为允许中转。
+                # 旧表头的角色列则和其他未知列一样忽略，不进入数据库/API。
+                flag = parts[5].lower()
+                flags = {"", "0", "1", "true", "false", "yes", "no", "on", "off", "是", "否"}
+                legacy = flag not in flags or len(parts) == len(cols) + 1
+                if not flag and len(parts) > 6 and parts[6].lower() in flags - {""}:
+                    legacy = True
+                if legacy:
+                    parts = parts[:5] + parts[6:]
             if len(parts) > len(cols):
                 errors.append({"line": idx, "error": "字段过多，最多 " + str(len(cols)) + " 列"})
                 continue

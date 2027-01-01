@@ -1,42 +1,101 @@
-// Uses the same world coordinates as topoInner, independent of pan and zoom.
+// One immutable graph snapshot drives every format; pan, zoom and focus are UI-only.
 (function () {
   'use strict';
-  const pad = 32;
+  const formats = new Set(['png', 'jpg', 'drawio', 'vsdx']);
 
-  function download(blob, fmt) {
+  function download(blob, fmt, scope) {
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = 'VPC-拓扑图.' + fmt;
+    const url = URL.createObjectURL(blob);
+    a.href = url;
+    a.download = 'VPC-拓扑图-' + (scope === 'global' ? '全局' : '当前视角') + '.' + fmt;
     document.body.appendChild(a);
     try { a.click(); } finally {
       a.remove();
-      setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
     }
   }
 
-  async function raster(svg, world, background, fmt) {
-    const box = world.getBBox();
-    const w = Math.ceil(box.width + 2 * pad), h = Math.ceil(box.height + 2 * pad);
-    // Keep oversized graphs within browser canvas size and memory limits.
-    const scale = Math.min(2, 8192 / w, 8192 / h, Math.sqrt(16000000 / (w * h)));
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.floor(w * scale));
-    canvas.height = Math.max(1, Math.floor(h * scale));
-    const copy = svg.cloneNode(true);
-    const styles = ['fill','fill-opacity','stroke','stroke-width','stroke-opacity',
-      'stroke-linecap','stroke-linejoin','stroke-dasharray','opacity','filter',
-      'font-family','font-size','font-weight','text-anchor','paint-order','color'];
-    const targets = [copy, ...copy.querySelectorAll('*')];
-    [svg, ...svg.querySelectorAll('*')].forEach((el, i) => {
-      const css = getComputedStyle(el);
-      for (const key of styles) targets[i].style.setProperty(key, css.getPropertyValue(key));
+  function number(value, label, positive) {
+    const n = Number(value);
+    if (value == null || value === '' || !Number.isFinite(n) || Math.abs(n) > 1000000 || (positive && n <= 0)) {
+      throw new Error(label + '无效或越界');
+    }
+    return n;
+  }
+
+  function colorResolver() {
+    // Read theme tokens only, never clone the focused/dimmed on-screen SVG.
+    const theme = getComputedStyle(document.getElementById('topo') || document.documentElement);
+    return function color(input) {
+      let value = String(input || '').trim();
+      const token = value.match(/^var\((--[\w-]+)\)$/);
+      if (token || value.startsWith('--')) value = theme.getPropertyValue(token ? token[1] : value).trim();
+      if (/^#[a-f0-9]{3}$/i.test(value)) value = '#' + value.slice(1).split('').map(c => c + c).join('');
+      const rgb = value.match(/^rgb\(\s*(\d+)\s*[, ]\s*(\d+)\s*[, ]\s*(\d+)\s*\)$/i);
+      if (rgb && rgb.slice(1).every(c => Number(c) <= 255)) {
+        value = '#' + rgb.slice(1).map(c => Number(c).toString(16).padStart(2, '0')).join('');
+      }
+      if (!/^#[a-f0-9]{6}$/i.test(value)) throw new Error('无法解析主题色：' + input);
+      return value.toUpperCase();
+    };
+  }
+
+  function describe(graph, color) {
+    if (!graph || !Array.isArray(graph.nodes) || !Array.isArray(graph.edges) || !graph.nodes.length) {
+      throw new Error('暂无可导出的拓扑');
+    }
+    if (graph.nodes.length + graph.edges.length > 30000) throw new Error('图元过多，暂不支持导出');
+    const ids = new Set();
+    const nodes = graph.nodes.map(n => {
+      const id = String(n.id == null ? '' : n.id);
+      if (!id || ids.has(id)) throw new Error('节点无效或重复');
+      ids.add(id);
+      return {id, kind:n.kind || n.type || 'vpc',
+        x:number(n.x, '节点横坐标'), y:number(n.y, '节点纵坐标'),
+        w:number(n.w, '节点宽度', true), h:number(n.h, '节点高度', true),
+        label:String(n.label == null ? (n.text == null ? '' : n.text) : n.label),
+        fontSize:number(n.fontSize == null ? 12 : n.fontSize, '字号', true),
+        fillColor:color(n.fillColor || n.fill || '--panel'),
+        strokeColor:color(n.strokeColor || n.stroke || '--accent'),
+        textColor:color(n.textColor || n.color || '--text')};
     });
-    copy.querySelector('#topo-world').removeAttribute('transform');
-    copy.setAttribute('viewBox', [box.x - pad, box.y - pad, w, h].join(' '));
-    copy.setAttribute('width', canvas.width);
-    copy.setAttribute('height', canvas.height);
-    copy.style.background = getComputedStyle(svg).backgroundImage;
-    const xml = new XMLSerializer().serializeToString(copy);
+    const edges = graph.edges.map((e, i) => {
+      const source = String(e.source == null ? e.from : e.source);
+      const target = String(e.target == null ? e.to : e.target);
+      if (!ids.has(source) || !ids.has(target)) throw new Error('连线端点不存在');
+      const raw = e.points || [{x:e.x1,y:e.y1},{x:e.x2,y:e.y2}];
+      if (!Array.isArray(raw) || raw.length < 2 || raw.length > 1000) throw new Error('连线折点无效');
+      const points = raw.map(p => ({x:number(p.x, '折点横坐标'), y:number(p.y, '折点纵坐标')}));
+      const first = points[0], last = points[points.length - 1];
+      const edge = {id:String(e.id == null ? 'edge-' + i : e.id), source, target, points,
+        x1:first.x, y1:first.y, x2:last.x, y2:last.y,
+        label:String(e.label == null ? '' : e.label),
+        strokeColor:color(e.strokeColor || e.color || '--dim'), dashed:!!e.dashed};
+      if (e.labelX != null) edge.labelX = number(e.labelX, '标签横坐标');
+      if (e.labelY != null) edge.labelY = number(e.labelY, '标签纵坐标');
+      return edge;
+    });
+    return {pageW:number(graph.pageW == null ? graph.width : graph.pageW, '画布宽度', true),
+      pageH:number(graph.pageH == null ? graph.height : graph.pageH, '画布高度', true),
+      background:color(graph.background || '--bg2'), nodes, edges};
+  }
+
+  async function raster(svgText, desc, fmt) {
+    if (typeof svgText !== 'string' || !svgText.trim()) throw new Error('缺少完整拓扑图像');
+    const parsed = new DOMParser().parseFromString(svgText, 'image/svg+xml');
+    const svg = parsed.documentElement;
+    if (svg.localName !== 'svg' || parsed.querySelector('parsererror')) throw new Error('拓扑图像格式无效');
+    // The graph producer owns geometry and styles. Do not measure the viewport,
+    // call getBBox(), or copy UI focus opacity into the exported image.
+    svg.setAttribute('viewBox', '0 0 ' + desc.pageW + ' ' + desc.pageH);
+    svg.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+    const scale = Math.min(2, 8192 / desc.pageW, 8192 / desc.pageH, Math.sqrt(16000000 / (desc.pageW * desc.pageH)));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.floor(desc.pageW * scale));
+    canvas.height = Math.max(1, Math.floor(desc.pageH * scale));
+    svg.setAttribute('width', canvas.width);
+    svg.setAttribute('height', canvas.height);
+    const xml = new XMLSerializer().serializeToString(svg);
     const url = URL.createObjectURL(new Blob([xml], {type:'image/svg+xml;charset=utf-8'}));
     try {
       const img = new Image();
@@ -44,9 +103,9 @@
       await img.decode();
       const ctx = canvas.getContext('2d');
       if (!ctx) throw new Error('画布创建失败');
-      ctx.fillStyle = background;
+      ctx.fillStyle = desc.background;
       ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.drawImage(img, 0, 0);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
       const mime = fmt === 'jpg' ? 'image/jpeg' : 'image/png';
       const blob = await new Promise(resolve => canvas.toBlob(resolve, mime, 0.95));
       if (!blob || blob.type !== mime) throw new Error('图片编码失败');
@@ -57,106 +116,34 @@
     }
   }
 
-  // Retain dragged positions unless they cover a heading, another device or a border.
-  function devices(b, sub, color, nodes) {
-    const top = sub.y + LAY.subHead, bottom = sub.y + sub.h;
-    const w = b.devs.length > 1 ? Math.min(60, sub.w / 2 - 8) : sub.w - 16;
-    const h = Math.min(34, LAY.rowH - 6);
-    function place(d, offset) {
-      return {id:'device-' + d.id, kind:'device', w, h,
-        x:sub.x + sub.w / 2 + (offset.dx || 0) - w / 2,
-        y:sub.y + sub.h / 2 + (offset.dy || 0) - h / 2,
-        label:clipSvg(d.name, w - 6, 9), fontSize:9, fillColor:color('--bg2'),
-        strokeColor:color(DEVCOLOR[d.kind] || '--accent'), textColor:color('--text')};
-    }
-    const placed = b.devs.map(d => place(d, d));
-    const overlaps = placed.some((p, i) => p.y < top || p.y + h > bottom ||
-      p.x < sub.x || p.x + w > sub.x + sub.w || placed.some((q, j) => j < i &&
-        Math.abs(p.x - q.x) < w + 2 && Math.abs(p.y - q.y) < h + 2));
-    if (!overlaps) nodes.push(...placed);
-    else b.devs.forEach((d, i) => nodes.push(place(d, slotInBox(b, i, b.devs.length))));
-  }
-
-  function describe(color, background) {
-    const nodes = [], edges = [], zones = new Map();
-    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
-    function include(x, y) {
-      left = Math.min(left, x); top = Math.min(top, y);
-      right = Math.max(right, x); bottom = Math.max(bottom, y);
-    }
-    for (const v of DATA.vpcs) {
-      const p = TOPO.pos[v.id];
-      if (!p) continue;
-      const L = layoutOf(v), id = 'vpc-' + v.id;
-      zones.set(id, {p, L});
-      include(p.x - L.hw, p.y - L.hh);
-      include(p.x + L.hw, p.y + L.hh);
-      const hub = v.role === 'hub';
-      nodes.push({id, kind:'vpc', x:p.x-L.hw, y:p.y-L.hh, w:L.hw*2, h:L.hh*2,
-        label:[clipSvg(v.name + (hub ? ' · HUB' : ''), L.hw*2-16, 11), vpcCidrText(v)].join('\n'),
-        fontSize:11, fillColor:color('--panel'), strokeColor:color(hub ? '--hub' : '--accent'),
-        textColor:color('--text')});
-      for (const b of L.boxes) {
-        if (b.empty) continue;
-        const w = b.devs.length ? b.hw*2 : Math.min(b.hw*2, 120);
-        const h = b.devs.length ? b.hh*2 : 74;
-        const sub = {id:'subnet-' + (b.loose ? 'loose-' + v.id : b.sid), kind:'subnet',
-          x:p.x + b.x - w/2, y:p.y + b.y - h/2, w, h,
-          label:[clipSvg(b.name, w-16, 9), b.cidr].filter(Boolean).join('\n'), fontSize:9,
-          fillColor:color('--panel2'), strokeColor:color(b.loose ? '--loose' : '--gridline'),
-          textColor:color('--sublabel')};
-        nodes.push(sub);
-        devices(b, sub, color, nodes);
-      }
-    }
-    if (!nodes.length) throw new Error('暂无可导出的拓扑');
-    for (const l of DATA.links || []) {
-      const source = 'vpc-' + l.a_vpc_id, target = 'vpc-' + l.b_vpc_id;
-      const a = zones.get(source), b = zones.get(target);
-      if (!a || !b) continue;
-      const seg = zoneEdge(a.p, a.L, b.p, b.L);
-      include(seg.x1, seg.y1); include(seg.x2, seg.y2);
-      edges.push({id:'edge-' + l.id, source, target, label:kindLabel(l.kind),
-        strokeColor:color(LINKCOLOR[l.kind] || '--dim'), ...seg});
-    }
-    for (const n of nodes) { n.x += pad-left; n.y += pad-top; }
-    for (const e of edges) {
-      e.x1 += pad-left; e.x2 += pad-left; e.y1 += pad-top; e.y2 += pad-top;
-    }
-    return {pageW:Math.ceil(right-left+2*pad), pageH:Math.ceil(bottom-top+2*pad),
-      background, nodes, edges};
-  }
-
-  window.exportTopology = async function (fmt) {
+  window.exportTopology = async function (fmt, scope = 'current') {
     try {
-      const svg = topoSvg(), world = topoWorld();
-      if (!svg || !world || !world.querySelector('.tnd')) throw new Error('暂无可导出的拓扑');
-      if (TOPO.edit) throw new Error('请先结束重命名');
-      const theme = getComputedStyle(svg);
-      function color(key) {
-        const name = key.replace(/^var\((--[\w-]+)\)$/, '$1');
-        const value = name.startsWith('--') ? theme.getPropertyValue(name).trim() : name;
-        if (!/^#[a-f0-9]{6}$/i.test(value)) throw new Error('无法解析主题色：' + name);
-        return value.toUpperCase();
-      }
-      const background = color('--bg2');
+      if (!formats.has(fmt)) throw new Error('不支持的导出格式');
+      if (scope !== 'current' && scope !== 'global') throw new Error('不支持的导出范围');
+      if (typeof TOPO !== 'undefined' && TOPO.edit) throw new Error('请先结束重命名');
+      if (typeof window.topologyExportGraph !== 'function') throw new Error('拓扑尚未就绪，请刷新后重试');
+      // current means the complete selected perspective, not the visible screen.
+      // The producer must ignore temporary line focus for both current and global.
+      const graph = await window.topologyExportGraph(scope);
+      const desc = describe(graph, colorResolver());
       if (fmt === 'png' || fmt === 'jpg') {
-        download(await raster(svg, world, background, fmt), fmt);
-        return;
+        download(await raster(graph.svg, desc, fmt), fmt, scope);
+        return true;
       }
-      if (fmt !== 'drawio' && fmt !== 'vsdx') throw new Error('不支持的导出格式');
       const res = await fetch('/api/topo/export', {method:'POST',
         headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({format:fmt, desc:describe(color, background)})});
+        body:JSON.stringify({format:fmt, desc})});
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
         throw new Error(err.error || err.message || 'HTTP ' + res.status);
       }
       const blob = await res.blob();
       if (!blob.size) throw new Error('导出文件为空');
-      download(blob, fmt);
+      download(blob, fmt, scope);
+      return true;
     } catch (err) {
-      toast('拓扑导出失败：' + err.message, 'err');
+      toast('拓扑导出失败：' + (err && err.message || String(err)), 'err');
+      return false;
     }
   };
 })();

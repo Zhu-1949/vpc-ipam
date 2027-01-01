@@ -14,7 +14,7 @@ import sys
 
 APP = "vpc-ipam"
 ROOT = os.path.abspath(".")
-VERSION = os.environ.get("VPC_IPAM_VERSION", "1.0.0")
+VERSION = os.environ.get("VPC_IPAM_VERSION", "1.3.0")
 IS_MAC = sys.platform == "darwin"
 
 # 前端静态资源必须一起打进去，否则打开是白屏
