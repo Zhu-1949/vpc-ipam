@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞私密报告
+    url: https://github.com/Zhu-1949/vpc-ipam/security/advisories/new
+    about: 请勿在公开 Issue 中披露漏洞细节
+  - name: 使用文档与常见问题
+    url: https://github.com/Zhu-1949/vpc-ipam#readme
+    about: 先阅读 README，确认环境、升级和体检规则说明

@@ -45,6 +45,9 @@ jobs:
       - name: 零依赖回归测试
         run: python scripts/run_regression.py
 
+      - name: 前端脚本回归
+        run: node tests/ui-regression.cjs
+
   # ────────────────────────────────────────────────────────────
   # macOS Apple Silicon（M1 / M2 / M3 / M4）
   # ────────────────────────────────────────────────────────────

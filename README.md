@@ -14,8 +14,10 @@
 [![Storage](https://img.shields.io/badge/storage-SQLite%20single--file-003B57?logo=sqlite&logoColor=white)](./app.py)
 [![Checks](https://img.shields.io/badge/health_checks-realtime-orange)](#体检项这是这个系统真正的价值)
 [![Version](https://img.shields.io/badge/version-v1.3.0-4a9eff)](./CHANGELOG.md)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)](./CONTRIBUTING.md)
+[![Contributor Covenant](https://img.shields.io/badge/Contributor%20Covenant-2.1-4baaaa)](./CODE_OF_CONDUCT.md)
 
-[下载即用](#下载即用) · [它解决什么问题](#它解决什么问题) · [截图](#截图) · [体检项](#体检项这是这个系统真正的价值) · [HTTP 接口](#http-接口) · [和 NetBox 有什么不同](#和-netbox-有什么不同)
+[下载即用](#下载即用) · [它解决什么问题](#它解决什么问题) · [截图](#截图) · [体检项](#体检项这是这个系统真正的价值) · [HTTP 接口](#http-接口) · [和 NetBox 有什么不同](#和-netbox-有什么不同) · [贡献](#贡献与支持) · [许可](#license)
 
 </div>
 
@@ -612,18 +614,27 @@ vpc-ipam/
 ├── scripts/
 │   ├── run_regression.py           # 在临时目录生成旧版演示库并执行回归
 │   └── smoke_test.py               # 启动打包产物并检查页面及接口
-├── tests/                          # 迁移、导入与导出回归及旧版夹具
+├── tests/                          # 迁移、导入导出回归及前端脚本回归
 ├── .github/
+│   ├── ISSUE_TEMPLATE/             # Bug / 功能建议模板与安全入口
+│   ├── PULL_REQUEST_TEMPLATE.md    # PR 检查清单
 │   └── workflows/
-│       └── build.yml               # 打 tag 自动构建三平台并发布 Release
+│       └── build.yml               # 回归测试；打 tag 构建三平台并发布 Release
 ├── docs/
 │   ├── logo.svg
 │   └── screenshots/
-├── vpc_ipam.db                     # SQLite 数据（首次启动自动创建，不入库）
+├── .editorconfig                   # 缩进与换行约定
+├── .gitattributes                  # 统一 LF 换行与二进制文件标记
+├── .gitignore                      # 忽略数据库、备份与打包产物
 ├── CHANGELOG.md                    # 版本变更记录
+├── CODE_OF_CONDUCT.md              # 行为准则
+├── CONTRIBUTING.md                 # 贡献指南与本地测试命令
+├── LICENSE                         # MIT License
+├── README.md
 ├── RELEASE_NOTES.md                # 当前版本发布说明与升级提醒
-├── LICENSE
-└── README.md
+├── SECURITY.md                     # 漏洞报告方式与安全边界
+├── THIRD_PARTY_NOTICES.md          # 第三方组件与许可声明
+└── vpc_ipam.db                     # SQLite 数据（首次启动自动创建，不入库）
 ```
 
 想改前端就改 `web/index.html`，刷新浏览器即可，没有编译。想改后端就改 `app.py`，重启进程。
@@ -642,6 +653,21 @@ python -m PyInstaller vpc-ipam.spec --noconfirm --clean
 
 ---
 
+## 贡献与支持
+
+欢迎提交 Issue、改进文档或 Pull Request。参与前请先阅读 [贡献指南](CONTRIBUTING.md) 和 [行为准则](CODE_OF_CONDUCT.md)。
+
+- **反馈问题 / 提建议**：使用 [Issue 模板](https://github.com/Zhu-1949/vpc-ipam/issues/new/choose)。提交前请移除真实 VPC 名称、云平台 VPC ID、IP、客户名称等业务信息，最好用 `--reset` 合成演示库复现。
+- **安全漏洞**：请勿公开提交 Issue，按 [SECURITY.md](SECURITY.md) 通过 GitHub 私密漏洞报告联系维护者。
+- **版本变化**：见 [CHANGELOG.md](CHANGELOG.md)；升级前请先备份数据库，尤其是跨大版本升级。
+- 本项目由个人维护，不提供商业支持或 SLA。
+
+---
+
 ## License
 
-[MIT](LICENSE)
+本项目以 **MIT License** 开源，Copyright (c) 2026 vpc-ipam contributors，完整文本见 [LICENSE](LICENSE)。
+
+- 你可以在保留版权与许可声明的前提下自由使用、修改、分发和商用。
+- 运行时只依赖 Python 标准库与 SQLite，前端无第三方框架；打包与 CI 使用的第三方组件见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- 除非适用法律要求或书面同意，软件按「现状」提供，不附带任何明示或暗示担保；详见 LICENSE。

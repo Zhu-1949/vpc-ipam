@@ -1,0 +1,21 @@
+# 统一文本换行，避免 Windows / macOS 协作产生整文件 diff
+* text=auto eol=lf
+*.py text eol=lf
+*.js text eol=lf
+*.cjs text eol=lf
+*.html text eol=lf
+*.css text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.spec text eol=lf
+*.svg text eol=lf
+
+# 二进制文件
+*.png binary
+*.ico binary
+*.icns binary
+*.db binary
+*.zip binary
+*.exe binary
