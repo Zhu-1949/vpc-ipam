@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run migration/export regression tests against a synthetic legacy database only."""
+from contextlib import closing
 import importlib.util
 import os
 from pathlib import Path
@@ -19,7 +20,7 @@ def make_baseline(root):
     app = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(app)
     app.init_db(demo=True)
-    with app.db() as conn:
+    with closing(app.db()) as conn:
         columns = [row["name"] for row in conn.execute("PRAGMA table_info(vpcs)")]
         assert "role" in columns
         assert conn.execute("SELECT count(*) FROM vpcs").fetchone()[0] > 0

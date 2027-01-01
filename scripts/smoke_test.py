@@ -3,7 +3,7 @@
 
 Deliberately Python instead of bash: on Windows, launching a GUI-subsystem process
 (PyInstaller console=False exe) in the background from Git Bash makes the step wait
-forever on the child stdout pipe. Popen + terminate does not have that problem.
+forever on the child stdout pipe. The marker enables a clean self-shutdown.
 
 Output is intentionally ASCII-only: GitHub Actions runners on Windows default to
 cp1252 stdout, and any CJK character would raise UnicodeEncodeError.
@@ -11,18 +11,20 @@ cp1252 stdout, and any CJK character would raise UnicodeEncodeError.
 Usage: python3 scripts/smoke_test.py <binary> <port>
 """
 import csv
+import http.client
 import io
 import json
 import os
 import re
-import shutil
+from pathlib import Path
+import plistlib
 import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.request
+import uuid
 
+ROOT = Path(__file__).resolve().parents[1]
 TIMEOUT = 180  # seconds; onefile builds unpack a ~10 MB runtime on first launch
 
 
@@ -35,9 +37,17 @@ def _safe_streams():
             pass
 
 
-def get(url, timeout=3):
-    with urllib.request.urlopen(url, timeout=timeout) as r:
-        return r.status, r.read()
+def get(port, path):
+    # Do not follow redirects or use a proxy when checking a local package.
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        conn.request("GET", path)
+        with conn.getresponse() as response:
+            if response.status != 200:
+                raise RuntimeError("GET %s -> %s" % (path, response.status))
+            return response.read()
+    finally:
+        conn.close()
 
 
 def dump_log(home):
@@ -52,100 +62,115 @@ def dump_log(home):
     print("--- end log ---")
 
 
-def main():
-    _safe_streams()
-    if len(sys.argv) < 3:
-        print("usage: smoke_test.py <binary> <port>")
-        return 2
-    binary, port = sys.argv[1], sys.argv[2]
-    base = "http://127.0.0.1:" + port
+def require(ok, reason):
+    if not ok:
+        raise RuntimeError(reason)
 
-    # Isolated data dir so the run cannot touch a real installation, and so we
-    # know exactly where the app log lands.
-    home = tempfile.mkdtemp(prefix="vpc-ipam-smoke-")
-    env = dict(os.environ)
-    env["VPC_IPAM_HOME"] = home
-    env["VPC_IPAM_DB"] = os.path.join(home, "vpc_ipam.db")
-    env["VPC_IPAM_NO_DIALOG"] = "1"  # a native error dialog would block forever on CI
 
-    print("start:", binary, "port:", port, "home:", home, flush=True)
-    proc = subprocess.Popen(
-        [binary, "--port", port, "--reset", "--no-browser"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        env=env,
-    )
+def check_instance(port, instance, version):
+    info = json.loads(get(port, "/api/smoke"))
+    require(info == {"instance": instance, "port": port, "version": version, "frozen": True},
+            "wrong process, port or packaged version")
 
+
+def check_log(home, port, version):
+    log = (home / "vpc-ipam.log").read_text(encoding="utf-8")
+    require("启动 版本=" + version + " frozen=True " in log, "wrong version in startup log")
+    require("已监听 http://127.0.0.1:%d\n" % port in log, "unexpected listening port")
+
+
+def check_bundle(port):
+    data = json.loads(get(port, "/api/data"))
+    require(data.get("vpcs"), "synthetic VPCs missing")
+    require(all("role" not in v for v in data["vpcs"]), "legacy VPC role leaked into /api/data")
+    print(" ".join("%s=%d" % (k, len(data[k])) for k in ("vpcs", "subnets", "links", "routes", "devices")))
+    html = get(port, "/")
+    require(len(html) >= 1000, "index page looks broken (blank screen)")
+    page = html.decode("utf-8")
+    require("p-anchorSearch" in page, "VPC search selector is missing")
+    require("搜索 VPC 名称 / VPC ID" in page, "VPC search prompt is missing")
+    for selector in (".ip-ledger", ".ix-table-scroll"):
+        pattern = re.escape(selector) + r"\s+thead\s*\{[^}]*\bposition\s*:\s*sticky\b"
+        require(re.search(pattern, page), "sticky thead rule is missing: " + selector)
+    require(re.search(r"<script\b[^>]*\bsrc\s*=\s*[\"']/export[.]js[\"']", page),
+            "index does not load export.js")
+    script = get(port, "/export.js")
+    require(b"window.exportTopology" in script and script == (ROOT / "web" / "export.js").read_bytes(),
+            "bundled export.js differs from the tested source")
+    print("GET /export.js -> %d bytes (source match)" % len(script))
+    exported = get(port, "/api/export?what=vpcs")
+    rows = list(csv.reader(io.StringIO(exported.decode("utf-8-sig"))))
+    require(len(rows) > 1, "VPC CSV export is empty")
+    require("允许中转" in rows[0], "VPC CSV transit column is missing")
+    require(not any("role" in cell.lower() or "角色" in cell for cell in rows[0]), "legacy VPC role leaked into CSV")
+    require(len(rows) - 1 == len(data["vpcs"]), "VPC CSV row count does not match /api/data")
+    print("GET /api/export?what=vpcs -> %d VPC rows" % (len(rows) - 1))
+
+
+def run(binary, port, home):
+    version = (ROOT / "VERSION").read_text(encoding="ascii").strip()
+    if sys.platform == "darwin":
+        with (Path(binary).resolve().parents[1] / "Info.plist").open("rb") as f:
+            info = plistlib.load(f)
+        for key in ("CFBundleVersion", "CFBundleShortVersionString"):
+            require(info.get(key) == version, "wrong " + key)
+    instance = uuid.uuid4().hex
+    env = dict(os.environ, VPC_IPAM_HOME=str(home), VPC_IPAM_DB=str(home / "vpc_ipam.db"),
+               VPC_IPAM_NO_DIALOG="1", TMPDIR=str(home), TEMP=str(home), TMP=str(home))
+    env.pop("VPC_IPAM_VERSION", None)
+    # Populate a new database before starting the binary. Never reset a DB or
+    # send a write request to a possibly occupied port.
+    subprocess.run([sys.executable, "-B", "-c", "import app; app.init_db(demo=True)"],
+                   cwd=ROOT, env=env, check=True, timeout=30)
+    marker = home / ".smoke-running"
+    marker.touch(exist_ok=False)
+    env["VPC_IPAM_SMOKE_ID"] = instance
+    print("start:", binary, "port:", port, "version:", version, flush=True)
+    proc = subprocess.Popen([binary, "--port", str(port), "--no-browser"], env=env,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        deadline = time.time() + TIMEOUT
-        last_err = None
-        while time.time() < deadline:
-            if proc.poll() is not None:
-                print("process exited early, code:", proc.returncode)
-                dump_log(home)
-                return 1
+        deadline = time.monotonic() + TIMEOUT
+        while True:
+            require(proc.poll() is None, "process exited early: %s" % proc.returncode)
             try:
-                status, body = get(base + "/api/data")
-                if status == 200:
-                    data = json.loads(body)
-                    # --reset deliberately loads demo data: do not mistake it for
-                    # a fresh-install empty DB, or let an empty list mask role leaks.
-                    assert data.get("vpcs"), "--reset did not create demo VPCs"
-                    assert all("role" not in v for v in data["vpcs"]), "legacy VPC role leaked into /api/data"
-                    print("HTTP=200", flush=True)
-                    print(
-                        "vpcs=%d subnets=%d links=%d routes=%d devices=%d"
-                        % (
-                            len(data.get("vpcs", [])),
-                            len(data.get("subnets", [])),
-                            len(data.get("links", [])),
-                            len(data.get("routes", [])),
-                            len(data.get("devices", [])),
-                        )
-                    )
-                    st, html = get(base + "/")
-                    print("GET / -> %d, %d bytes" % (st, len(html)))
-                    if st != 200 or len(html) < 1000:
-                        print("index page looks broken (blank screen)")
-                        dump_log(home)
-                        return 1
-                    page = html.decode("utf-8")
-                    assert "p-anchorSearch" in page, "VPC search selector is missing"
-                    assert "搜索 VPC 名称 / VPC ID" in page, "VPC search prompt is missing"
-                    for selector in (".ip-ledger", ".ix-table-scroll"):
-                        pattern = re.escape(selector) + r"\s+thead\s*\{[^}]*\bposition\s*:\s*sticky\b"
-                        assert re.search(pattern, page), "sticky thead rule is missing: " + selector
-                    st, script = get(base + "/export.js")
-                    assert st == 200 and b"window.exportTopology" in script, "bundled export.js is missing or invalid"
-                    print("GET /export.js -> %d, %d bytes" % (st, len(script)))
-                    st, exported = get(base + "/api/export?what=vpcs")
-                    rows = list(csv.reader(io.StringIO(exported.decode("utf-8-sig"))))
-                    assert st == 200 and rows and len(rows) > 1, "VPC CSV export is empty"
-                    assert "允许中转" in rows[0], "VPC CSV transit column is missing"
-                    assert not any("role" in cell.lower() or "角色" in cell for cell in rows[0]), "legacy VPC role leaked into CSV"
-                    assert len(rows) - 1 == len(data["vpcs"]), "VPC CSV row count does not match /api/data"
-                    print("GET /api/export?what=vpcs -> %d, %d VPC rows" % (st, len(rows) - 1))
-                    print("smoke test PASSED")
-                    return 0
-            except AssertionError as e:
-                print("smoke test FAILED:", e)
-                dump_log(home)
-                return 1
-            except (urllib.error.URLError, OSError, ValueError) as e:
-                last_err = e
-            time.sleep(0.5)
-        print("startup timed out (%ds), last error: %s" % (TIMEOUT, last_err))
-        dump_log(home)
-        return 1
+                check_instance(port, instance, version)
+                break
+            except OSError as exc:
+                require(time.monotonic() < deadline, "startup timed out: %s" % exc)
+                time.sleep(0.5)
+        check_log(home, port, version)
+        check_bundle(port)
+        check_instance(port, instance, version)
+        require(proc.poll() is None, "process exited during smoke test")
     finally:
-        proc.terminate()
+        # Allow the Windows onefile parent to reap its child and remove its files.
+        marker.unlink(missing_ok=True)
         try:
             proc.wait(timeout=15)
         except subprocess.TimeoutExpired:
-            proc.kill()
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], timeout=15)
+            else:
+                proc.kill()
             proc.wait(timeout=15)
-        print("process stopped", flush=True)
-        shutil.rmtree(home, ignore_errors=True)
+            raise RuntimeError("smoke process did not stop cleanly")
+    require(proc.returncode == 0, "nonzero exit: %s" % proc.returncode)
+
+
+def main():
+    _safe_streams()
+    if len(sys.argv) != 3 or not sys.argv[2].isdecimal() or not 1 <= int(sys.argv[2]) <= 65535:
+        print("usage: smoke_test.py <binary> <port>")
+        return 2
+    with tempfile.TemporaryDirectory(prefix="vpc-ipam-smoke-") as home:
+        try:
+            run(sys.argv[1], int(sys.argv[2]), Path(home))
+        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError, http.client.HTTPException) as exc:
+            print("smoke test FAILED:", exc)
+            dump_log(home)
+            return 1
+    print("smoke test PASSED")
+    return 0
 
 
 if __name__ == "__main__":

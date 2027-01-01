@@ -12,7 +12,9 @@ import csv
 import io
 import ipaddress
 import json
+import math
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -27,14 +29,23 @@ from urllib.parse import parse_qs, quote, urlparse
 from xml.etree import ElementTree as ET
 
 APP_NAME = "vpc-ipam"
-# 默认值随发布版本更新；运行时可通过 VPC_IPAM_VERSION 显式覆盖。
-VERSION = os.environ.get("VPC_IPAM_VERSION", "1.3.0")
+SMOKE_ID = os.environ.get("VPC_IPAM_SMOKE_ID", "")
 
 # 打包成单文件 exe / .app 后，PyInstaller 会把资源解压到临时目录（退出即删），
 # 所以「程序资源」和「用户数据」必须分开定位，否则用户关掉程序数据就静默丢了。
 FROZEN = bool(getattr(sys, "frozen", False))
 # 资源目录：打包后指向解压出来的临时目录，源码运行时就是本文件所在目录
 RES_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+
+# 源码和安装包使用同一份资源，不从启动环境猜版本。缺失时由 main 走原生报错。
+try:
+    with open(os.path.join(RES_DIR, "VERSION"), encoding="ascii") as f:
+        VERSION = f.read().strip()
+    if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:[.](?:0|[1-9][0-9]*)){2}", VERSION):
+        raise ValueError("版本格式应为 X.Y.Z")
+except (OSError, ValueError) as exc:
+    VERSION = ""
+    VERSION_ERROR = str(exc)
 
 
 def _user_data_dir():
@@ -60,6 +71,10 @@ WEB_DIR = os.path.join(RES_DIR, "web")
 WRITE_LOCK = threading.Lock()
 # 单个请求体上限（字节）。台账类写入都是小 JSON，8MB 已经非常宽松。
 MAX_BODY = 8 * 1024 * 1024
+# 上传时另计 Base64 与 JSON；确认导入时允许解码后的 UTF-8 文本与转义开销。
+MAX_IMPORT_FILE = 8 * 1024 * 1024
+MAX_UPLOAD_BODY = 12 * 1024 * 1024
+MAX_IMPORT_BODY = 32 * 1024 * 1024
 # 结构化拓扑导出单独限流，位图由浏览器本地生成
 MAX_EXPORT_BODY = 64 * 1024 * 1024
 
@@ -206,6 +221,24 @@ def init_db(demo=False):
         _init_db(conn, demo)
 
 
+def _ensure_write_indexes(conn):
+    """旧库只跳过有历史重复的那项约束，不删改旧行；修复后下次启动会补齐。"""
+    indexes = (
+        ("uq_links_pair", "links", "min(a_vpc_id,b_vpc_id),max(a_vpc_id,b_vpc_id)", ""),
+        ("uq_devices_vpc_name", "devices", "vpc_id,trim(name)", ""),
+        ("uq_devices_link_cepe", "devices", "link_id,cepe", " WHERE link_id IS NOT NULL AND cepe<>''"),
+    )
+    for name, table, keys, where in indexes:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (name,)).fetchone():
+            continue
+        # 空端点不参与 SQLite 的唯一性比较。
+        check = " WHERE a_vpc_id IS NOT NULL AND b_vpc_id IS NOT NULL" if table == "links" else where
+        if conn.execute("SELECT 1 FROM " + table + check + " GROUP BY " + keys +
+                        " HAVING COUNT(*)>1 LIMIT 1").fetchone():
+            continue
+        conn.execute("CREATE UNIQUE INDEX " + name + " ON " + table + "(" + keys + ")" + where)
+
+
 def _init_db(conn, demo):
     try:
         # PRAGMA foreign_keys 在事务中切换无效，必须先关闭再开启原子升级事务。
@@ -230,6 +263,7 @@ def _init_db(conn, demo):
         if "cepe" not in dcols:
             conn.execute("ALTER TABLE devices ADD COLUMN cepe TEXT NOT NULL DEFAULT ''")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_devices_link ON devices(link_id)")
+        _ensure_write_indexes(conn)
         # 首次启动空库；只为显式演示和旧库迁移准备默认资源池。
         if (demo or (need_res and conn.execute("SELECT 1 FROM vpcs LIMIT 1").fetchone())) and conn.execute("SELECT COUNT(*) c FROM res_pools").fetchone()["c"] == 0:
             for nm, note in (("上海4", "默认资源池"), ("苏州", ""), ("内蒙3", "")):
@@ -349,10 +383,7 @@ def _net(cidr):
 
 
 def _sub_of(a, b):
-    try:
-        return a.subnet_of(b)
-    except TypeError:
-        return False
+    return a is not None and b is not None and a.version == b.version and a.subnet_of(b)
 
 
 def _ip(s):
@@ -363,16 +394,15 @@ def _ip(s):
 
 
 def _ip_host(s):
-    """取地址部分：兼容纯 IP 与带 /掩码 的 IPv4（CE/PE 常见写法 192.0.2.250/30）。"""
+    """读取纯 IP 或带前缀的主机地址，保留旧 IPv6 供体检；写入另做 IPv4 校验。"""
     t = str(s or "").strip()
     if not t:
         return None
     if "/" in t:
         try:
-            iface = ipaddress.ip_interface(t)
-        except Exception:
+            return ipaddress.ip_interface(t).ip
+        except ValueError:
             return None
-        return iface.ip if iface.version == 4 else None
     return _ip(t)
 
 
@@ -392,16 +422,14 @@ def _cepe_ip(s):
 
 def _ip_in(addr, net):
     """地址是否落在网段内；addr 为 None 或类型不匹配时返回 False。"""
-    if addr is None or net is None:
-        return False
     try:
-        return addr in net
-    except Exception:
+        return addr.version == net.version and addr in net
+    except (AttributeError, TypeError):
         return False
 
 
 def _domain(v):
-    """VPC 所属的路由域。空值统一归到 default；只有显式填了不同域才视为隔离。"""
+    """路由域标签，空值归到 default。标签不同不代表已实施隔离。"""
     d = str((v or {}).get("routing_domain") or "").strip()
     return d or "default"
 
@@ -426,20 +454,75 @@ def _vpc_nets(vpcs):
     return out
 
 
-def _addr_nets(vpcs, subnets, vnets=None):
-    """VPC 的实际地址空间：有子网就用子网，没有子网才回退到主/扩展网段。"""
-    vnets = vnets if vnets is not None else _vpc_nets(vpcs)
-    out = {}
-    for v in vpcs or []:
-        own = []
+class _PrefixOwners:
+    """每个 VPC 单独合并相邻子网；按掩码和网络地址查找，不能跨所有者拼接。"""
+
+    def __init__(self, nets_by_vpc):
+        self.by_mask = {}
+        self.starts = []
+        for vid, nets in nets_by_vpc.items():
+            for net in ipaddress.collapse_addresses(nets):
+                start = int(net.network_address)
+                bucket = self.by_mask.setdefault(int(net.netmask), {})
+                bucket.setdefault(start, set()).add(vid)
+                self.starts.append(start)
+        self.starts.sort()
+
+    def covering(self, dest):
+        """完整覆盖目标的所有 VPC，最多查 IPv4 的 33 个前缀长度。"""
+        if dest.version != 4:
+            return set()
+        start, mask = int(dest.network_address), int(dest.netmask)
+        owners = set()
+        for m, bucket in self.by_mask.items():
+            if m <= mask:
+                owners.update(bucket.get(start & m, ()))
+        return owners
+
+    def starts_in(self, dest):
+        """更具体的前缀也算相交，但不能据此认定整段直达。"""
+        from bisect import bisect_left
+        if dest.version != 4:
+            return False
+        i = bisect_left(self.starts, int(dest.network_address))
+        return i < len(self.starts) and self.starts[i] <= int(dest.broadcast_address)
+
+
+class _RouteSpace:
+    """路径和体检共用的 IPv4 归属索引；保留未合并的原始地址段逐一验证回程。"""
+
+    def __init__(self, vnets, subnets, sn=None):
+        ranges = {vid: [n for n in nets if n.version == 4] for vid, nets in vnets.items()}
+        self.subnets = {vid: [] for vid in ranges}
         for s in subnets or []:
-            if s.get("vpc_id") != v["id"]:
-                continue
-            n = _net(s.get("cidr"))
-            if n is not None:
-                own.append(n)
-        out[v["id"]] = own or (vnets.get(v["id"]) or [])
-    return out
+            vid = s.get("vpc_id")
+            n = sn.get(s["id"]) if sn is not None else _net(s.get("cidr"))
+            if vid in ranges and n is not None and n.version == 4:
+                self.subnets[vid].append(n)
+        self.sources = {vid: self.subnets[vid] or nets for vid, nets in ranges.items()}
+        self.real = _PrefixOwners(self.subnets)
+        self.ranges = _PrefixOwners(ranges)
+
+    def owners(self, dest, allow_container=False):
+        owners = self.real.covering(dest)
+        # 去程必须有真实子网；体检仅在整段没有实际子网时才允许无子网 VPC 回退。
+        if owners or not allow_container or self.real.starts_in(dest):
+            return owners
+        return {vid for vid in self.ranges.covering(dest) if not self.subnets[vid]}
+
+
+def _route_index(routes):
+    """目的和下一跳只解析一次；旧 IPv6 记录留在台账，由 LEGACY_IPV6 单独提示。"""
+    parsed, active = [], {}
+    for r in routes or []:
+        n = _net(r.get("dest_cidr"))
+        gw = _net(r["next_hop"]) if r.get("next_hop") else None
+        if (n is not None and n.version != 4) or (gw is not None and gw.version != 4):
+            continue
+        parsed.append((r, n))
+        if n is not None and r.get("status") == "active":
+            active.setdefault(r.get("vpc_id"), []).append((r, n))
+    return parsed, active
 
 
 def _best_route(routes, dest):
@@ -447,68 +530,22 @@ def _best_route(routes, dest):
     返回 (route, route_net, partial)。partial 表示目标段只被更具体的路由部分覆盖。"""
     best = None
     partial = False
-    for r in routes or []:
-        if r.get("status") != "active":
+    for r, rn in routes:
+        if rn.version != dest.version:
             continue
-        rn = _net(r.get("dest_cidr"))
-        if rn is None or rn.version != dest.version:
-            continue
-        try:
-            if dest.subnet_of(rn):
-                try:
-                    metric = int(r.get("metric") or 100)
-                except (TypeError, ValueError):
-                    metric = 100
-                key = (rn.prefixlen, -metric, -int(r.get("id") or 0))
-                if best is None or key > best[0]:
-                    best = (key, r, rn)
-            elif dest.overlaps(rn):
-                partial = True
-        except (TypeError, ValueError):
-            continue
+        if dest.subnet_of(rn):
+            try:
+                metric = int(r.get("metric", 100))
+            except (TypeError, ValueError, OverflowError):
+                metric = 100
+            key = (rn.prefixlen, -metric, -int(r.get("id") or 0))
+            if best is None or key > best[0]:
+                best = (key, r, rn)
+        elif dest.overlaps(rn):
+            partial = True
     if best is not None:
         return best[1], best[2], False
     return None, None, partial
-
-
-def _covering_vpcs(dest, vpcs, addr_nets):
-    """完整覆盖目标前缀的 VPC。"""
-    found = []
-    for v in vpcs or []:
-        for n in addr_nets.get(v["id"], []):
-            if n.version != dest.version:
-                continue
-            try:
-                if dest.subnet_of(n):
-                    found.append(v)
-                    break
-            except TypeError:
-                continue
-    return found
-
-
-def _subnet_space(vpcs, subnets):
-    """只按实际子网构造落点空间；没有子网的 VPC 为空，不回退主/扩展网段。"""
-    out = {}
-    for v in vpcs or []:
-        own = []
-        for s in subnets or []:
-            if s.get("vpc_id") != v["id"]:
-                continue
-            n = _net(s.get("cidr"))
-            if n is not None:
-                own.append(n)
-        out[v["id"]] = own
-    return out
-
-
-def _subnet_owners(dest, vpcs, subnets):
-    """有实际子网完整覆盖目标的 VPC。VPC 主/扩展网段不算落点。"""
-    found = []
-    for v in vpcs or []:
-        if _covering_subnet(dest, subnets, v["id"]):
-            found.append(v)
-    return found
 
 
 def _overlapping_vpcs(dest, vpcs, vnets):
@@ -528,18 +565,16 @@ def _overlapping_vpcs(dest, vpcs, vnets):
 
 
 def _target_net(raw):
-    """把输入规范化为网络。单个 IP 自动补 /32 或 /128；带斜杠的允许主机位。"""
+    """单个 IPv4 自动补 /32；带斜杠的允许主机位。"""
     s = str(raw or "").strip()
     if not s:
         return None, "请输入 IP 或网段"
     if len(s) > 80:
         return None, "输入过长，最多 80 个字符"
     try:
-        if "/" in s:
-            n = ipaddress.ip_network(s, strict=False)
-        else:
-            ip = ipaddress.ip_address(s)
-            n = ipaddress.ip_network(str(ip) + ("/32" if ip.version == 4 else "/128"))
+        n = ipaddress.ip_network(s, strict=False)
+        if n.version != 4:
+            return None, "路径检查仅支持 IPv4 地址或网段"
         return n, ""
     except ValueError:
         return None, "IP/网段格式不正确，例如 10.0.1.25 或 10.0.1.0/24"
@@ -574,12 +609,14 @@ def _device_at(dest, devices, vpc_id):
     return None
 
 
-def _walk_path(start_id, dest, routes_by_vpc, link_by_id, vmap, addr_nets,
-               landing_nets=None, max_hops=16):
-    """从 start_id 按最长前缀逐跳到 dest。返回可渲染的逐跳结果；方向由调用方决定。
-    landing_nets 用于指定“算到达”的地址空间；默认沿用调用方传入的 addr_nets。"""
+_ROUTE_HOP_LIMIT = 16
+
+
+def _walk_path(start_id, dest, routes_by_vpc, link_by_id, vmap, landing_ids,
+               max_hops=_ROUTE_HOP_LIMIT, first_route=None):
+    """仅在完整覆盖 dest 的指定 VPC 才算到达。体检从被检查的路由开始计跳。"""
     cur = start_id
-    seen = set()
+    seen = {start_id}
     hops = []
     vpcs = [start_id]
 
@@ -608,11 +645,11 @@ def _walk_path(start_id, dest, routes_by_vpc, link_by_id, vmap, addr_nets,
 
     if start_id not in vmap:
         return pack("dangling", "发起 VPC 不存在")
-    for _ in range(max_hops):
-        if cur in seen:
-            return pack("loop", "逐跳回到了已经过的 VPC")
-        seen.add(cur)
-        r, rn, partial = _best_route(routes_by_vpc.get(cur, []), dest)
+    for i in range(max_hops):
+        if i == 0 and first_route is not None:
+            r, rn, partial = first_route, dest, False
+        else:
+            r, rn, partial = _best_route(routes_by_vpc.get(cur, ()), dest)
         cn = vmap.get(cur, {})
         if r is None:
             if partial:
@@ -661,23 +698,20 @@ def _walk_path(start_id, dest, routes_by_vpc, link_by_id, vmap, addr_nets,
             hops.append(hop)
             return pack("link_down", "互联「" + str(l.get("name")) + "」状态是 " +
                         str(l.get("status")))
-        reach_nets = addr_nets.get(nxt, []) if landing_nets is None else landing_nets.get(nxt, [])
-        reached = any(n.version == dest.version and dest.subnet_of(n)
-                      for n in reach_nets)
-        if reached:
+        hops.append(hop)
+        vpcs.append(nxt)
+        if nxt in seen:
+            hop["status"] = "loop"
+            return pack("loop", "逐跳回到了已经过的 VPC")
+        seen.add(nxt)
+        if nxt in landing_ids:
             hop["to_target"] = True
-            hops.append(hop)
-            vpcs.append(nxt)
             return pack("ok", "")
         if not pv.get("transit"):
             hop["status"] = "not_transit"
-            hops.append(hop)
-            vpcs.append(nxt)
             return pack("not_transit", pv.get("name", "?") + " 没有勾选「允许作为中转」")
-        hops.append(hop)
-        vpcs.append(nxt)
         cur = nxt
-    return pack("too_many_hops", "超过 " + str(max_hops) + " 跳仍未到达目标")
+    return pack("too_many_hops", "已达 " + str(max_hops) + " 跳检查上限，无法验证后续路径")
 
 
 def _target_info(owner, dest, subnets, devices):
@@ -692,6 +726,15 @@ def _target_info(owner, dest, subnets, devices):
         "subnet_cidr": (subnet or {}).get("cidr", ""),
         "device_name": (dev or {}).get("name", ""),
     }
+
+
+def _incomplete_forward(walk):
+    # 无法在当前台账或跳数预算内验证，不等于已经确认断路。
+    if walk["status"] == "too_many_hops":
+        return "too_many_hops", "去程待核实：" + walk["reason"]
+    if walk["status"] == "external_gateway":
+        return "external", "去程经外部网关：" + walk["reason"]
+    return "unreachable", "不可达：" + walk["reason"]
 
 
 def path_query(src_vpc_id, target):
@@ -718,11 +761,9 @@ def path_query(src_vpc_id, target):
     if src is None:
         return {"ok": False, "error": "发起方 VPC 不存在"}
     link_by_id = {l["id"]: l for l in links}
-    routes_by_vpc = {}
-    for r in routes:
-        routes_by_vpc.setdefault(r.get("vpc_id"), []).append(r)
+    _, routes_by_vpc = _route_index(routes)
     vnets = _vpc_nets(vpcs)
-    addr_nets = _addr_nets(vpcs, subnets, vnets)
+    space = _RouteSpace(vnets, subnets)
     query = {
         "src_vpc_id": src_id,
         "src_vpc_name": src.get("name", ""),
@@ -742,24 +783,22 @@ def path_query(src_vpc_id, target):
     # 目标落点先看实际子网，不看 VPC 主/扩展网段。多个 VPC 的主网段重叠但只有
     # 一个 VPC 真有子网承载目标时，直接落到那个 VPC；多个子网都覆盖目标时，
     # 再按「从发起方实际能走通哪条路由」来定，而不是一上来就报归属不唯一。
-    sub_owners = _subnet_owners(dest, vpcs, subnets)
-    landing_nets = _subnet_space(vpcs, subnets) if sub_owners else None
+    landing_ids = space.owners(dest)
+    sub_owners = [v for v in vpcs if v["id"] in landing_ids]
     route_probe = None
-    if _covering_subnet(dest, subnets, src_id):
+    if src_id in landing_ids:
         owner = src
     elif len(sub_owners) == 1:
         owner = sub_owners[0]
     elif len(sub_owners) > 1:
-        route_probe = _walk_path(src_id, dest, routes_by_vpc, link_by_id, vmap,
-                                 addr_nets, landing_nets=landing_nets)
+        route_probe = _walk_path(src_id, dest, routes_by_vpc, link_by_id, vmap, landing_ids)
         if route_probe["ok"]:
             owner = vmap.get(route_probe["vpcs"][-1])
         else:
             names = "、".join(v.get("name", "?") for v in sub_owners)
-            return dict(base, verdict="unreachable",
-                        summary="目标 " + str(dest) + " 有多个 VPC 的子网覆盖：" + names +
-                                "；但从「" + src.get("name", "") + "」没有可走通的路由：" +
-                                route_probe["reason"],
+            verdict, reason = _incomplete_forward(route_probe)
+            return dict(base, verdict=verdict,
+                        summary="目标 " + str(dest) + " 有多个 VPC 的子网覆盖：" + names + "；" + reason,
                         candidates=[{"vpc_id": v["id"], "vpc_name": v.get("name", "")}
                                     for v in sub_owners],
                         forward=route_probe,
@@ -771,7 +810,7 @@ def path_query(src_vpc_id, target):
             return dict(base, verdict="no_subnet",
                         summary="目标 " + str(dest) + " 落在 " +
                                 "、".join(v.get("name", "?") for v in ranges) +
-                                " 的主/扩展网段内，但不属于任何子网；没有可用落点",
+                                " 的主/扩展网段范围，但没有单个 VPC 的子网完整覆盖目标；没有可用落点",
                         candidates=[{"vpc_id": v["id"], "vpc_name": v.get("name", "")}
                                     for v in ranges])
         return dict(base, verdict="unowned",
@@ -789,24 +828,18 @@ def path_query(src_vpc_id, target):
                     highlights={"links": {"forward": [], "reverse": []},
                                 "vpcs": {"forward": [src_id], "reverse": [src_id]}})
     fwd = route_probe if route_probe is not None else _walk_path(
-        src_id, dest, routes_by_vpc, link_by_id, vmap, addr_nets,
-        landing_nets=landing_nets)
+        src_id, dest, routes_by_vpc, link_by_id, vmap, landing_ids)
     if not fwd["ok"]:
-        verdict = "external" if fwd["status"] == "external_gateway" else "unreachable"
-        return dict(base, verdict=verdict, summary="不可达：" + fwd["reason"],
+        verdict, reason = _incomplete_forward(fwd)
+        return dict(base, verdict=verdict, summary=reason,
                     target=target_info, forward=fwd,
                     highlights={"links": {"forward": fwd["links"], "reverse": []},
                                 "vpcs": {"forward": fwd["vpcs"], "reverse": []}})
-    src_nets = sorted(addr_nets.get(src_id, []),
-                      key=lambda n: (int(n.network_address), n.prefixlen))
-    # 发起方自己声明的网段天然属于自己，不再拿全局 VPC 范围去判归属；
-    # 否则只要另一个 VPC 的主网段与之重叠，就会被误判成“源网段归属不唯一”。
-    src_has_subnet = any(s.get("vpc_id") == src_id for s in subnets)
-    rev_landing = landing_nets if src_has_subnet else None
+    # 原始源段逐一验回程；只有回到拥有该段的发起方才算到达，不能在重叠的第三方停下。
+    src_nets = sorted(space.sources[src_id], key=lambda n: (int(n.network_address), n.prefixlen))
     checked = []
     for p in src_nets:
-        w = _walk_path(owner["id"], p, routes_by_vpc, link_by_id, vmap, addr_nets,
-                       landing_nets=rev_landing)
+        w = _walk_path(owner["id"], p, routes_by_vpc, link_by_id, vmap, {src_id})
         checked.append({
             "prefix": str(p), "ok": w["ok"], "status": w["status"],
             "reason": w["reason"], "hops": w["hops"], "links": w["links"],
@@ -814,7 +847,7 @@ def path_query(src_vpc_id, target):
         })
     if not checked:
         rev = {"ok": False, "status": "no_source",
-               "reason": "发起方 VPC 没有可用地址网段", "checked": [],
+               "reason": "发起方 VPC 没有可用 IPv4 网段", "checked": [],
                "links": [], "vpcs": [], "asymmetric": False}
     else:
         fails = [c for c in checked if not c["ok"]]
@@ -822,10 +855,11 @@ def path_query(src_vpc_id, target):
         if not fails:
             rev_status, rev_reason = "ok", ""
         elif not oks:
-            rev_status, rev_reason = fails[0]["status"], fails[0]["reason"]
+            failure = next((f for f in fails if f["status"] == "too_many_hops"), fails[0])
+            rev_status, rev_reason = failure["status"], failure["reason"]
         else:
             rev_status = "partial"
-            rev_reason = "部分源网段缺回程：" + fails[0]["prefix"] + "（" + fails[0]["reason"] + "）"
+            rev_reason = "部分源网段回程未通过验证：" + fails[0]["prefix"] + "（" + fails[0]["reason"] + "）"
         rev_links, rev_vpcs = [], []
         for c in checked:
             # 只高亮真正走通的回程段；no_route 的 checked 里只有目标 VPC 本身，
@@ -851,6 +885,9 @@ def path_query(src_vpc_id, target):
     if rev["status"] == "ok":
         verdict = "reachable"
         summary = "可达：" + fwd["path_text"] + "；回程已验证"
+    elif rev["status"] == "too_many_hops":
+        verdict = "too_many_hops"
+        summary = "去程可达：" + fwd["path_text"] + "；回程待核实：" + rev["reason"]
     elif rev["status"] == "external_gateway":
         verdict = "return_external"
         summary = "去程可达：" + fwd["path_text"] + "；目标 VPC 有回源路由，但经外部网关，拓扑内无法验证"
@@ -870,6 +907,16 @@ def path_query(src_vpc_id, target):
 
 def _ip_int(n):
     return int(n.network_address), int(n.broadcast_address)
+
+
+def _special_ip(addr, net):
+    """按实际 IPv4 子网判断保留地址；/31 两端和 /32 单主机均可用。"""
+    if net is not None and net.version == 4 and net.prefixlen < 31:
+        if addr == net.network_address:
+            return "网络地址"
+        if addr == net.broadcast_address:
+            return "广播地址"
+    return None
 
 
 def ip_query(query):
@@ -908,13 +955,13 @@ def ip_query(query):
         conn.close()
     vmap = {v["id"]: v for v in vpcs}
     smap = {s["id"]: s for s in subnets}
+    sn = {s["id"]: _net(s.get("cidr")) for s in subnets}
     lmap = {l["id"]: l for l in links}
     qs, qe = _ip_int(net)
     blocks = []
     special = None
 
-    def match_network(raw_cidr):
-        n = _net(raw_cidr)
+    def match_network(n):
         if n is None or n.version != 4 or not n.overlaps(net):
             return None
         if is_range:
@@ -926,7 +973,7 @@ def ip_query(query):
     vpc_hits = []
     for v in vpcs:
         for cidr_role, raw_c in (("主网段", v.get("cidr")), ("扩展网段", v.get("ext_cidr"))):
-            n = match_network(raw_c)
+            n = match_network(_net(raw_c))
             if n is None:
                 continue
             kind = "contain" if net.subnet_of(n) else "inside"
@@ -936,16 +983,13 @@ def ip_query(query):
     # —— 2) 子网 ——
     sub_hits = []
     for s in subnets:
-        n = match_network(s.get("cidr"))
+        n = match_network(sn[s["id"]])
         if n is None:
             continue
         kind = "contain" if net.subnet_of(n) else "inside"
         # 单 IP 查询本身是 /32，网络和广播地址按实际子网判断。
-        if not is_range and n.prefixlen < 31:
-            if ip == n.network_address:
-                special = "网络地址"
-            elif ip == n.broadcast_address:
-                special = "广播地址"
+        if not is_range:
+            special = special or _special_ip(ip, n)
         v = vmap.get(s.get("vpc_id")) or {}
         sub_hits.append({"subnet_id": s["id"], "subnet_name": s.get("name", ""),
                          "subnet_cidr": str(n), "vpc_id": s.get("vpc_id"),
@@ -958,7 +1002,7 @@ def ip_query(query):
         if a is None or a.version != 4 or a not in net:
             continue
         if is_range:
-            # CE/PE 可能在所有登记网段之外，仅扣除设备地址，不扣整个掩码段。
+            # 设备地址可能在所有登记网段之外，仅扣除主机地址，不扣整个掩码段。
             blocks.append((int(a), int(a)))
         v = vmap.get(d.get("vpc_id")) or {}
         s = smap.get(d.get("subnet_id")) or {}
@@ -967,7 +1011,8 @@ def ip_query(query):
                          "kind": d.get("kind", ""), "ip": str(a),
                          "ip_raw": d.get("ip", ""), "cepe": d.get("cepe") or "",
                          "vpc_id": d.get("vpc_id"), "vpc_name": v.get("name", ""),
-                         "subnet_name": s.get("name", ""), "subnet_cidr": s.get("cidr", ""),
+                         "subnet_name": s.get("name", ""),
+                         "subnet_cidr": str(sn.get(d.get("subnet_id")) or s.get("cidr", "")),
                          "link_id": d.get("link_id"), "link_name": l.get("name", ""),
                          "status": d.get("status", "")})
     base = {"ok": True, "input": raw, "is_range": is_range,
@@ -1053,12 +1098,19 @@ def topo_export(body):
     """仅接收结构化图元，不执行客户端脚本或启动外部渲染器。"""
     import math
     import re
+    if not isinstance(body, dict):
+        raise ValueError("拓扑格式有误")
     fmt = body.get("format")
     desc = body.get("desc")
     if fmt not in ("drawio", "vsdx") or not isinstance(desc, dict):
         raise ValueError("请选择 drawio 或 vsdx 并提供拓扑描述")
     def number(x):
-        n = float(x)
+        if isinstance(x, bool):
+            raise ValueError("坐标格式有误")
+        try:
+            n = float(x)
+        except (ValueError, TypeError, OverflowError):
+            raise ValueError("坐标格式有误") from None
         if not math.isfinite(n) or abs(n) > 1000000:
             raise ValueError("坐标越界")
         return n
@@ -1066,17 +1118,24 @@ def topo_export(body):
         if not isinstance(x, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", x):
             raise ValueError("颜色格式错误")
         return x
-    width, height = number(desc["pageW"]), number(desc["pageH"])
-    bg = color(desc["background"])
-    nodes, edges = desc["nodes"], desc["edges"]
+    def text(value):
+        value = str(value)
+        if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]", value):
+            raise ValueError("标签包含无效 XML 字符")
+        return value
+    def valid_id(value):
+        return type(value) is int or (isinstance(value, str) and bool(value.strip()))
+    width, height = number(desc.get("pageW")), number(desc.get("pageH"))
+    bg = color(desc.get("background"))
+    nodes, edges = desc.get("nodes"), desc.get("edges")
     if not isinstance(nodes, list) or not isinstance(edges, list) or not nodes or min(width,height)<=0 or len(nodes)+len(edges)>30000:
         raise ValueError("画布为空或图元过多")
     ids, vertex_bounds = {}, {}
     for i, n in enumerate(nodes, 2):
-        if not isinstance(n, dict) or n["id"] in ids:
+        if not isinstance(n, dict) or not valid_id(n.get("id")) or n["id"] in ids:
             raise ValueError("节点无效或重复")
         ids[n["id"]] = str(i)
-        vertex_bounds[n["id"]] = tuple(number(n[k]) for k in ("x", "y", "w", "h"))
+        vertex_bounds[n["id"]] = tuple(number(n.get(k)) for k in ("x", "y", "w", "h"))
         if min(vertex_bounds[n["id"]][2:]) <= 0:
             raise ValueError("图元尺寸无效")
     def xml(root):
@@ -1091,70 +1150,119 @@ def topo_export(body):
     ns = "http://schemas.microsoft.com/office/visio/2012/main"
     page = ET.Element("PageContents", xmlns=ns)
     shapes = sub(page,"Shapes")
+    connects = sub(page, "Connects") if fmt == "vsdx" and edges else None
+    ports = {}  # 节点 Shape ID -> {页面像素坐标: Connection 行号（从 0 开始）}
+
+    def cell(parent, name, value, formula=None):
+        c = sub(parent, "Cell", N=name, V=str(value))
+        if formula:
+            c.set("F", formula)
+
     def cells(parent, **values):
         for key, val in values.items():
-            sub(parent,"Cell",N=key,V=str(val))
-    def shape(idx,x,y,w,h,fill,line,ink,label,size,edge=False,center=False,polyline=None,dashed=False,label_pos=None):
-        # Visio 使用英寸，原点在左下。连线采用局部坐标和旋转角。
-        x,y,w,h = x/96,(height-y)/96,w/96,-h/96
-        cx,cy = x+w/2,y+h/2
-        s = sub(shapes,"Shape",ID=str(idx),Type="Shape",NameU="Shape."+str(idx))
-        if edge and polyline is None:
-            cells(s,BeginX=x,BeginY=y,EndX=x+w,EndY=y+h,Angle=math.atan2(h,w))
-            w,h = math.hypot(w,h),0
-        else:
-            h = -h
-        cells(s,PinX=cx,PinY=cy,Width=w,Height=h,LocPinX=w/2,LocPinY=h/2,
-              FillForegnd=fill,FillPattern=int(not edge),LineColor=line,LinePattern=2 if dashed else 1,
-              LineWeight=0.014,VerticalAlign=1 if edge or center else 0,TopMargin=0.035)
+            cell(parent, key, val)
+
+    def geometry(s, points, label, ink, size, edge=False):
         if label:
             cells(sub(sub(s,"Section",N="Character"),"Row",IX="0"),Color=ink,Size=size/96)
             cells(sub(sub(s,"Section",N="Paragraph"),"Row",IX="0"),HorzAlign=1)
-            if edge:
-                label_x, label_y = label_pos if label_pos is not None else (w/2, 0.13)
-                cells(s,TxtWidth=max(w,1.5),TxtHeight=0.24,TxtPinX=label_x,TxtPinY=label_y,TxtLocPinX=max(w,1.5)/2,TxtLocPinY=0.12)
-        geo=sub(s,"Section",N="Geometry",IX="0")
-        cells(geo,NoFill=int(edge),NoLine=0)
-        points=polyline if polyline is not None else [(0,0),(w,0)]
-        if not edge:
-            points.extend([(w,h),(0,h),(0,0)])
-        for j,(u,v) in enumerate(points,1):
-            cells(sub(geo,"Row",T="MoveTo" if j==1 else "LineTo",IX=str(j)),X=u,Y=v)
+        geo = sub(s, "Section", N="Geometry", IX="0")
+        cells(geo, NoFill=int(edge), NoLine=0)
+        for j, (x, y) in enumerate(points, 1):
+            row = sub(geo, "Row", T="MoveTo" if j == 1 else "LineTo", IX=str(j))
+            if edge and j in (1, len(points)):
+                # 端点胶合后随节点移动：页面坐标转换到未旋转的形状局部坐标。
+                end = "Begin" if j == 1 else "End"
+                cell(row, "X", x, end + "X-PinX+LocPinX")
+                cell(row, "Y", y, end + "Y-PinY+LocPinY")
+            else:
+                cells(row, X=x, Y=y)
         if label:
-            sub(s,"Text").text=label
-    shape(1,0,0,width,height,bg,bg,bg,"",10)
-    for i,e in enumerate(edges,len(nodes)+2):
-        if not isinstance(e,dict):
-            raise ValueError("连线格式有误")
-        a,b=ids[e["source"]],ids[e["target"]]
-        line=color(e["strokeColor"])
-        label=str(e.get("label", ""))
+            sub(s, "Text").text = label
+
+    def shape(idx, x, y, w, h, fill, line, ink, label, size, center=False):
+        if fmt != "vsdx":
+            return
+        s = sub(shapes, "Shape", ID=idx, Type="Shape", NameU="Shape." + idx)
+        cells(s, PinX=(x+w/2)/96, PinY=(height-y-h/2)/96, Width=w/96, Height=h/96,
+              LocPinX=w/192, LocPinY=h/192, FillForegnd=fill, FillPattern=1,
+              LineColor=line, LinePattern=1, LineWeight=0.014, VerticalAlign=int(center), TopMargin=0.035)
+        if idx in ports:
+            section = sub(s, "Section", N="Connection")
+            for (px, py), ix in ports[idx].items():
+                row = sub(section, "Row", IX=str(ix))
+                # Visio 的局部原点在左下，输入像素从左上向下。
+                cell(row, "X", (px-x)/96, f"Width*{(px-x)/w}")
+                cell(row, "Y", (y+h-py)/96, f"Height*{(y+h-py)/h}")
+                cells(row, DirX=0, DirY=0, Type=0)
+        geometry(s, [(0,0), (w/96,0), (w/96,h/96), (0,h/96), (0,0)], label, ink, size)
+
+    def connector(idx, a, b, points, line, dashed, label, label_center):
+        s = sub(shapes, "Shape", ID=idx, Type="Shape", NameU="Connector." + idx)
+        # XForm1D 使用页面英寸，保留 source → target 顺序（包括向左的线）。
+        for end, part, node, pt in (("Begin", 9, a, points[0]), ("End", 12, b, points[-1])):
+            rows = ports.setdefault(node, {})
+            ix = rows.setdefault(pt, len(rows))
+            # Connections.X1 对应 Connection 的第 0 行及 ToPart 100。
+            ref = f"Sheet.{node}!Connections"
+            formula = f"PAR(PNT({ref}.X{ix+1},{ref}.Y{ix+1}))"
+            cell(s, end + "X", pt[0]/96, formula)
+            cell(s, end + "Y", (height-pt[1])/96, formula)
+            cell(s, "BegTrigger" if end == "Begin" else "EndTrigger", 2,
+                 f"_XFTRIGGER(Sheet.{node}!EventXFMod)")
+            sub(connects, "Connect", FromSheet=idx, FromCell=end + "X", FromPart=str(part),
+                ToSheet=node, ToCell=f"Connections.X{ix+1}", ToPart=str(100+ix))
+
+        # 局部坐标系以折线包围盒左下为原点；旋转角固定为 0，避免重复旋转。
+        xs, ys = zip(*points)
+        left, bottom = min(xs), max(ys)
+        w, h = (max(xs)-left)/96, (bottom-min(ys))/96
+        geom = [((x-left)/96, (bottom-y)/96) for x, y in points]
+        cell(s, "PinX", (xs[0]+xs[-1])/192, "GUARD((BeginX+EndX)/2)")
+        cell(s, "PinY", (height-(ys[0]+ys[-1])/2)/96, "GUARD((BeginY+EndY)/2)")
+        cell(s, "Angle", 0, "GUARD(0)")
+        cells(s, Width=w, Height=h, LocPinX=(geom[0][0]+geom[-1][0])/2,
+              LocPinY=(geom[0][1]+geom[-1][1])/2, ObjType=2, ConFixedCode=2,
+              FillPattern=0, LineColor=line, LinePattern=2 if dashed else 1,
+              LineWeight=0.014, VerticalAlign=1, TopMargin=0.035)
+        if label:
+            tx, ty = (w/2, h/2+0.13) if label_center is None else (
+                (label_center[0]-left)/96, (bottom-label_center[1])/96)
+            cells(s, TxtWidth=max(w,1.5), TxtHeight=0.24, TxtPinX=tx, TxtPinY=ty,
+                  TxtLocPinX=max(w,1.5)/2, TxtLocPinY=0.12)
+        geometry(s, geom, label, line, 10, edge=True)
+
+    shape("1",0,0,width,height,bg,bg,bg,"",10)
+    for i, e in enumerate(edges, len(nodes)+2):
+        if not isinstance(e, dict) or any(not valid_id(e.get(k)) or e[k] not in ids
+                                          for k in ("source", "target")):
+            raise ValueError("连线端点不存在")
+        a, b = ids[e["source"]], ids[e["target"]]
+        line = color(e.get("strokeColor"))
+        label = text(e.get("label", ""))
         raw_points = e.get("points")
         dashed = e.get("dashed") is True
+        if raw_points is None:
+            points = [(number(e.get("x1")), number(e.get("y1"))),
+                      (number(e.get("x2")), number(e.get("y2")))]
+        else:
+            if (not isinstance(raw_points, list) or not 2 <= len(raw_points) <= 1000 or
+                    any(not isinstance(point, dict) for point in raw_points)):
+                raise ValueError("折线路径格式有误")
+            points = [(number(p.get("x")), number(p.get("y"))) for p in raw_points]
+        label_center = None
+        if label and e.get("labelX") is not None and e.get("labelY") is not None:
+            label_center = (number(e["labelX"]), number(e["labelY"]))
+        if fmt == "vsdx":
+            connector(str(i), a, b, points, line, dashed, label, label_center)
+            continue
         style = f"endArrow=none;strokeColor={line};fontColor={line};labelBackgroundColor={bg};html=0;"
         if dashed:
             style += "dashed=1;"
         if raw_points is None:
-            x, y, u, v = (number(e[k]) for k in ("x1", "y1", "x2", "y2"))
-            if u < x:
-                x, y, u, v = u, v, x, y
-            shape(i, x, y, u-x, v-y, bg, line, line, label, 10, True, dashed=dashed)
             c = sub(root, "mxCell", id=str(i), parent="1", edge="1", source=a, target=b, value=label, style=style)
             sub(c, "mxGeometry", {"as":"geometry", "relative":"1"})
             continue
-        if (not isinstance(raw_points, list) or not 2 <= len(raw_points) <= 1000 or
-                any(not isinstance(point, dict) for point in raw_points)):
-            raise ValueError("折线路径格式有误")
-        points = [(number(point["x"]), number(point["y"])) for point in raw_points]
-        xs, ys = zip(*points)
-        left, top, bottom = min(xs), min(ys), max(ys)
-        geom = [((x-left)/96, (bottom-y)/96) for x, y in points]
-        label_center = None
-        if label and e.get("labelX") is not None and e.get("labelY") is not None:
-            label_center = (number(e["labelX"]), number(e["labelY"]))
-        label_pos = None if label_center is None else ((label_center[0]-left)/96, (bottom-label_center[1])/96)
-        shape(i, left, top, max(max(xs)-left, 1), max(bottom-top, 1), bg, line, line,
-              label, 10, True, polyline=geom, dashed=dashed, label_pos=label_pos)
 
         # Keep the waypoints and attach both ends to the corresponding VPC shapes.
         style += "noEdgeStyle=1;rounded=1;exitPerimeter=0;entryPerimeter=0;"
@@ -1183,14 +1291,16 @@ def topo_export(body):
                 sub(waypoints, "mxPoint", x=str(x), y=str(y))
     for n in nodes:
         idx=ids[n["id"]]
-        x,y,w,h=(number(n[k]) for k in ("x","y","w","h"))
-        if min(w,h)<=0:
-            raise ValueError("图元尺寸无效")
-        fill,line,ink=(color(n[k]) for k in ("fillColor","strokeColor","textColor"))
+        x,y,w,h=vertex_bounds[n["id"]]
+        fill,line,ink=(color(n.get(k)) for k in ("fillColor","strokeColor","textColor"))
         size=number(n.get("fontSize",11))
-        label=str(n.get("label",""))
+        if size <= 0:
+            raise ValueError("字号无效")
+        label=text(n.get("label",""))
         center = n.get("kind") == "device"
         shape(idx,x,y,w,h,fill,line,ink,label,size,center=center)
+        if fmt == "vsdx":
+            continue
         style=(f"rounded=1;html=0;whiteSpace=wrap;verticalAlign=top;spacingTop=3;fontSize={size};"
                f"fillColor={fill};strokeColor={line};fontColor={ink};")
         if center:
@@ -1260,9 +1370,9 @@ def _link_guard(conn, a_id, b_id, exclude_id=None):
     if len(rows) != 2:
         return False, "选择的 VPC 不存在"
     m = {r["id"]: r for r in rows}
-    sql = ("SELECT id FROM links WHERE ((a_vpc_id=? AND b_vpc_id=?)"
-           " OR (a_vpc_id=? AND b_vpc_id=?))")
-    args = [a_id, b_id, b_id, a_id]
+    sql = ("SELECT id FROM links WHERE min(a_vpc_id,b_vpc_id)=?"
+           " AND max(a_vpc_id,b_vpc_id)=?")
+    args = [min(a_id, b_id), max(a_id, b_id)]
     if exclude_id:
         sql += " AND id<>?"
         args.append(exclude_id)
@@ -1274,32 +1384,44 @@ def _link_guard(conn, a_id, b_id, exclude_id=None):
 
 
 def save_positions(items):
-    """保存画布上节点的坐标。items 是 [{vpc_id, x, y}, ...]。
-    拓扑图允许自由拖拽，拖完的布局必须能持久化，否则刷新一次就白摆了。"""
+    """只确认实际落库的坐标。窗口打开后节点可能在其他窗口被删除。"""
     if not isinstance(items, list):
-        return False, "positions 必须是数组"
-    conn = db()
-    try:
-        with WRITE_LOCK:
-            n = 0
-            for it in items:
-                try:
-                    vid = int(it.get("vpc_id"))
-                    x = float(it.get("x"))
-                    y = float(it.get("y"))
-                except (TypeError, ValueError, AttributeError):
-                    continue
-                if not conn.execute("SELECT 1 FROM vpcs WHERE id=?", (vid,)).fetchone():
-                    continue
-                conn.execute(
-                    "INSERT INTO topo_pos(vpc_id,x,y) VALUES(?,?,?)"
-                    " ON CONFLICT(vpc_id) DO UPDATE SET x=excluded.x, y=excluded.y",
-                    (vid, x, y))
-                n += 1
-            conn.commit()
-        return True, n
-    finally:
-        conn.close()
+        return False, {"error": "positions 必须是数组"}
+
+    points, requested = {}, set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        try:
+            raw_id = item.get("vpc_id")
+            if type(raw_id) not in (str, int):
+                continue
+            vid = int(raw_id)
+            if not 0 < vid <= 2**63 - 1:
+                continue
+            requested.add(vid)
+            if isinstance(item.get("x"), bool) or isinstance(item.get("y"), bool):
+                continue
+            x, y = float(item.get("x")), float(item.get("y"))
+            if math.isfinite(x) and math.isfinite(y):
+                points[vid] = (x, y)
+        except (TypeError, ValueError, OverflowError):
+            continue
+
+    # 在同一写事务中筛除失效节点。重复提交同一 ID 时，最后一个有效点生效。
+    with WRITE_LOCK, closing(db()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = {row[0] for row in conn.execute("SELECT id FROM vpcs")}
+        saved = [vid for vid in points if vid in existing]
+        conn.executemany(
+            "INSERT INTO topo_pos(vpc_id,x,y) VALUES(?,?,?)"
+            " ON CONFLICT(vpc_id) DO UPDATE SET x=excluded.x, y=excluded.y",
+            ((vid, *points[vid]) for vid in saved))
+    result = dict(saved=len(saved), saved_ids=saved, skipped=len(items) - len(saved),
+                  skipped_ids=sorted(requested.difference(saved)))
+    if not saved:
+        result["error"] = "没有可保存的有效节点，请检查坐标或刷新后重试"
+    return bool(saved), result
 
 
 def reset_positions():
@@ -1314,48 +1436,68 @@ def reset_positions():
         conn.close()
 
 
-def _route_trace(start_vpc_id, dest, routes_by_vpc, link_by_id, vmap, addr_nets):
-    """从某个 VPC 出发，按最长前缀匹配模拟逐跳转发，判断这条路径能不能到 dest。
-    返回 ok / external / dead / nontransit / down / loop。"""
-    cur = start_vpc_id
-    seen = set()
-    for _ in range(16):
-        if cur in seen:
-            return "loop"
-        seen.add(cur)
-        best = None
-        for r in routes_by_vpc.get(cur, []):
-            if r.get("status") != "active":
-                continue
-            rn = _net(r.get("dest_cidr"))
-            if rn is None or not dest.subnet_of(rn):
-                continue
-            if best is None or rn.prefixlen > best[0]:
-                best = (rn.prefixlen, r)
-        if best is None:
-            return "dead"
-        r = best[1]
-        if not r.get("link_id"):
-            return "external"
-        l = link_by_id.get(r["link_id"])
-        if not l or l.get("status") != "active":
-            return "down"
-        a, b = l.get("a_vpc_id"), l.get("b_vpc_id")
-        nxt = b if a == cur else (a if b == cur else None)
-        if nxt is None:
-            return "dead"
-        pnets = addr_nets.get(nxt) or []
-        if any(dest == p or dest.subnet_of(p) for p in pnets):
-            return "ok"
-        pv = vmap.get(nxt)
-        if not pv or not pv.get("transit"):
-            return "nontransit"
-        cur = nxt
-    return "loop"
+def _route_issue(route, dest, routes_by_vpc, link_by_id, vmap, landing_ids):
+    """启用路由从第一跳开始计入预算，逐跳选择与路径检查完全相同。"""
+    vid = route["vpc_id"]
+    trace = _walk_path(vid, dest, routes_by_vpc, link_by_id, vmap, landing_ids,
+                       first_route=route)
+    status = trace["status"]
+    if status in ("ok", "external_gateway"):
+        return None
+    path = vmap[vid].get("name", "?") + " 到 " + str(dest)
+    issue = dict(severity="warn", entity="route", ref=route["id"],
+                 detail=path + "：" + trace["reason"])
+    if status == "loop":
+        return dict(issue, severity="error", code="ROUTE_LOOP", title="路由环路: " + path)
+    if status == "too_many_hops":
+        return dict(issue, code="ROUTE_TOO_MANY_HOPS", title="达到跳数上限，无法验证: " + path)
+    if status == "not_transit":
+        peer = trace["hops"][-1]["peer_vpc_name"]
+        return dict(issue, code="ROUTE_VIA_NON_TRANSIT", title="路由经过的 " + peer + " 未开启中转")
+    if status in ("link_down", "dangling"):
+        if len(trace["hops"]) == 1:
+            return dict(issue, code="ROUTE_VIA_DOWN", title="路由的下一跳互联当前不可用")
+        return dict(issue, code="TRANSIT_PATH_DOWN", title="中转路径上有互联不可用")
+    return dict(issue, severity="error", code="TRANSIT_NO_ROUTE", title="中转断链: " + path)
+
+
+def _subnet_overlaps(subnets, sn):
+    """按地址族扫闭区间，同点先开后关，保留嵌套、重复及单地址的所有跨 VPC 冲突对。"""
+    events = []
+    for i, s in enumerate(subnets):
+        n = sn[s["id"]]
+        if n is not None:
+            lo, hi = _ip_int(n)
+            events.append((n.version, lo, False, i))
+            events.append((n.version, hi, True, i))
+    # 按 VPC 分组可整组略过自身，即便一个 VPC 内大量子网重复也无需两两比较。
+    active = {}
+    events.sort()
+    for _, _, end, i in events:
+        vid = subnets[i]["vpc_id"]
+        if end:
+            del active[vid][i]
+            if not active[vid]:
+                del active[vid]
+            continue
+        for other, members in active.items():
+            if other != vid:
+                for j in members:
+                    # 与原先按输入顺序两两比较时的引用方向一致。
+                    yield (subnets[j], subnets[i]) if j < i else (subnets[i], subnets[j])
+        active.setdefault(vid, {})[i] = None
 
 
 def analyze(vpcs, subnets, links=None, devices=None, routes=None):
     issues = []
+
+    def legacy_ipv6(entity, ref, name, *fields):
+        parts = [label + " " + str(n) for label, n in fields if n is not None and n.version == 6]
+        if parts:
+            issues.append(dict(severity="warn", code="LEGACY_IPV6", entity=entity, ref=ref,
+                               title=name + " 含历史 IPv6 地址",
+                               detail="、".join(parts) + "。保留原值供查看和导出；新增、导入和查询仅支持 IPv4。"))
+
     vnets = {}
     vmap = {v["id"]: v for v in vpcs}
     for v in vpcs:
@@ -1368,33 +1510,32 @@ def analyze(vpcs, subnets, links=None, devices=None, routes=None):
         else:
             nets.append(n)
             raw = str(v["cidr"]).strip()
-            if str(n) != raw:
+            if n.version == 4 and str(n) != raw:
                 issues.append(dict(severity="warn", code="MISALIGNED", entity="vpc", ref=v["id"],
                                    title="VPC " + v["name"] + " 主网段未对齐",
                                    detail=raw + " 会被规范化为 " + str(n) + "，建议直接改成 " + str(n)))
         ext_raw = str(v.get("ext_cidr") or "").strip()
+        ne = None
         if ext_raw:
             ne = _net(ext_raw)
             if ne is None:
                 issues.append(dict(severity="error", code="VPC_EXT_BAD", entity="vpc", ref=v["id"],
                                    title="VPC " + v["name"] + " 扩展网段非法", detail=ext_raw))
-            elif n is not None and ne.overlaps(n):
+            elif n is not None and ne.version == n.version and ne.overlaps(n):
                 issues.append(dict(severity="error", code="VPC_EXT_OVERLAP", entity="vpc", ref=v["id"],
                                    title="VPC " + v["name"] + " 扩展网段和主网段重叠",
                                    detail=str(ne) + " 与主网段 " + str(n) + " 重叠；两段必须互不重叠"))
             else:
                 nets.append(ne)
-                if str(ne) != ext_raw:
+                if ne.version == 4 and str(ne) != ext_raw:
                     issues.append(dict(severity="warn", code="MISALIGNED", entity="vpc", ref=v["id"],
                                        title="VPC " + v["name"] + " 扩展网段未对齐",
                                        detail=ext_raw + " 会被规范化为 " + str(ne) + "，建议直接改成 " + str(ne)))
+        legacy_ipv6("vpc", v["id"], "VPC " + v["name"], ("主网段", n), ("扩展网段", ne))
         if not v.get("res_pool_id"):
             issues.append(dict(severity="warn", code="NO_RES_POOL", entity="vpc", ref=v["id"],
                                title="VPC " + v["name"] + " 没有归属资源池",
                                detail="至少选一个资源池，否则连它部署在哪个机房都说不清"))
-    # 地址空间以子网为准：VPC 主网段/扩展网段只是分配容器，允许与其他 VPC 重叠。
-    # 子网存在时，实际可路由/可分配地址就是这些子网；没有子网时才退回 VPC 网段。
-    addr_nets = _addr_nets(vpcs, subnets, vnets)
     deg, peer, comp_of, groups = _topo_graph(vpcs, links or [])
     link_by_id = {l["id"]: l for l in (links or [])}
     sn = {}
@@ -1405,6 +1546,11 @@ def analyze(vpcs, subnets, links=None, devices=None, routes=None):
             issues.append(dict(severity="error", code="BAD_CIDR", entity="subnet", ref=s["id"],
                                title="子网 " + s["name"] + " 网段非法", detail=str(s["cidr"])))
             continue
+        legacy_ipv6("subnet", s["id"], "子网 " + s["name"], ("网段", n))
+        if n.version == 4 and str(n) != str(s["cidr"]).strip():
+            issues.append(dict(severity="warn", code="MISALIGNED", entity="subnet", ref=s["id"],
+                               title="子网 " + s["name"] + " 网段写法未规范",
+                               detail=str(s["cidr"]) + " 按 " + str(n) + " 计算，请核对后更新"))
         v = vmap.get(s["vpc_id"])
         vnets_own = vnets.get(s["vpc_id"]) or []
         if v and vnets_own and not any(_sub_of(n, x) for x in vnets_own):
@@ -1412,24 +1558,27 @@ def analyze(vpcs, subnets, links=None, devices=None, routes=None):
                                title="子网 " + s["name"] + " 不在其 VPC 内",
                                detail=str(n) + " 不在 " + v["name"] + " 的 " +
                                       " / ".join(str(x) for x in vnets_own) + " 内"))
-    for i in range(len(subnets)):
-        for j in range(i + 1, len(subnets)):
-            a, b = subnets[i], subnets[j]
-            na, nb = sn.get(a["id"]), sn.get(b["id"])
-            if na and nb and na.overlaps(nb) and a["vpc_id"] != b["vpc_id"]:
-                va = vmap.get(a["vpc_id"], {})
-                vb = vmap.get(b["vpc_id"], {})
-                issues.append(dict(severity="error", code="SUBNET_OVERLAP", entity="subnet", ref=a["id"],
-                                   title="跨 VPC 子网重叠: " + a["name"] + " <-> " + b["name"],
-                                   detail=str(na) + "（" + va.get("name", "?") + "）与 " + str(nb) +
-                                          "（" + vb.get("name", "?") + "）重叠"))
-    # 互联关系层面的检查：只查指向已删除 VPC 的悬空关系；网段重叠不再视为错误
+    for a, b in _subnet_overlaps(subnets, sn):
+        va = vmap.get(a["vpc_id"], {})
+        vb = vmap.get(b["vpc_id"], {})
+        detail = (str(sn[a["id"]]) + "（" + va.get("name", "?") + "）与 " +
+                  str(sn[b["id"]]) + "（" + vb.get("name", "?") + "）重叠")
+        if _domain(va) != _domain(vb):
+            detail += "；路由域不同，仍需核实隔离措施（NAT/VRF）"
+        issues.append(dict(severity="error", code="SUBNET_OVERLAP", entity="subnet", ref=a["id"],
+                           title="跨 VPC 子网重叠: " + a["name"] + " <-> " + b["name"], detail=detail))
+    for r in routes or []:
+        legacy_ipv6("route", r["id"], "路由 #" + str(r["id"]),
+                    ("目的网段", _net(r.get("dest_cidr"))), ("下一跳", _ip_host(r.get("next_hop"))))
+    # 互联本身和托管端点分别检查；不要用字典覆盖掉同角色的重复记录。
     for l in (links or []):
         va, vb = vmap.get(l.get("a_vpc_id"), {}), vmap.get(l.get("b_vpc_id"), {})
         if not va or not vb:
             issues.append(dict(severity="error", code="LINK_DANGLING", entity="link", ref=l["id"],
                                title="互联关系指向了不存在的 VPC",
                                detail=l.get("name", "") + " 的某一端 VPC 已被删除"))
+    if devices is not None:
+        issues.extend(_cepe_issues(link_by_id, devices))
     # 连通性只检查客观连接关系，不预设中心或边缘角色。
     for v in vpcs:
         if not deg.get(v["id"]):
@@ -1444,13 +1593,13 @@ def analyze(vpcs, subnets, links=None, devices=None, routes=None):
                            detail="；".join("[" + "、".join(named[i] for i in g) + "]" for g in multi) +
                                   "。这些域之间没有任何互联，跨域访问不通"))
     # ---------- 静态路由：全部由用户手工维护，这里只做一致性诊断 ----------
-    routes_by_vpc = {}
-    for r in (routes or []):
-        routes_by_vpc.setdefault(r.get("vpc_id"), []).append(r)
+    space = _RouteSpace(vnets, subnets, sn)
+    parsed, routes_by_vpc = _route_index(routes)
     dest_seen = {}
-    for r in (routes or []):
+    source_prefixes = {vid: set(nets) for vid, nets in space.sources.items()}
+    dest_links = {}
+    for r, n in parsed:
         owner = vmap.get(r.get("vpc_id"))
-        n = _net(r.get("dest_cidr"))
         nm = (owner or {}).get("name", "?")
         if n is None:
             issues.append(dict(severity="error", code="ROUTE_BAD_CIDR", entity="route", ref=r["id"],
@@ -1470,8 +1619,8 @@ def analyze(vpcs, subnets, links=None, devices=None, routes=None):
                                       "，同一目的网段只允许一条，否则转发结果不确定"))
         else:
             dest_seen[key] = r["id"]
-        own_nets = addr_nets.get(owner["id"]) or []
-        if any(n == x or n.subnet_of(x) for x in own_nets):
+        landing_ids = space.owners(n, allow_container=True)
+        if owner["id"] in landing_ids:
             issues.append(dict(severity="error", code="ROUTE_SELF", entity="route", ref=r["id"],
                                title="路由目的是本 VPC 自己的地址: " + str(n),
                                detail=nm + " 的子网/网段已经直连，不需要再为它配置静态路由"))
@@ -1490,78 +1639,28 @@ def analyze(vpcs, subnets, links=None, devices=None, routes=None):
                                    title="路由所属 VPC 不是该互联的端点",
                                    detail=nm + " 到 " + str(n) + " 选了互联「" + str(l.get("name")) +
                                           "」，但这条互联两端都不是 " + nm))
-            elif l.get("status") != "active":
-                issues.append(dict(severity="warn", code="ROUTE_VIA_DOWN", entity="route", ref=r["id"],
-                                   title="路由的下一跳互联当前不可用",
-                                   detail=nm + " 到 " + str(n) + " 走「" + str(l.get("name")) +
-                                          "」，但这条互联状态是 " + str(l.get("status"))))
-            else:
-                a, b = l.get("a_vpc_id"), l.get("b_vpc_id")
-                peer_id = b if a == r.get("vpc_id") else a
-                pv = vmap.get(peer_id)
-                pnets = addr_nets.get(peer_id) or []
-                if pv is not None and any(n == p or n.subnet_of(p) for p in pnets):
-                    pass  # 直达对端 VPC（主网段或扩展网段），正常
-                elif pv is not None:
-                    if not pv.get("transit"):
-                        issues.append(dict(severity="warn", code="ROUTE_VIA_NON_TRANSIT", entity="route", ref=r["id"],
-                                           title="路由经过的 " + str(pv.get("name")) + " 未开启中转",
-                                           detail=nm + " 到 " + str(n) + " 的下一跳是 " + str(pv.get("name")) +
-                                                  "，但该 VPC 没勾选「允许作为中转」。云上对等连接默认不转发第三方流量，"
-                                                  "这条路由大概率被丢弃"))
-                    else:
-                        st = _route_trace(peer_id, n, routes_by_vpc, link_by_id, vmap, addr_nets)
-                        if st == "dead":
-                            issues.append(dict(severity="error", code="TRANSIT_NO_ROUTE", entity="route", ref=r["id"],
-                                               title="中转断链: " + str(pv.get("name")) + " 没有到 " + str(n) + " 的路由",
-                                               detail=nm + " 的流量先到 " + str(pv.get("name")) +
-                                                      "，但那里没有匹配 " + str(n) + " 的下一跳，流量会在中转点被丢弃"))
-                        elif st == "loop":
-                            issues.append(dict(severity="error", code="ROUTE_LOOP", entity="route", ref=r["id"],
-                                               title="路由环路: " + nm + " 到 " + str(n),
-                                               detail="逐跳跟踪下一跳时回到了已经过的 VPC，报文会在环里打转"))
-                        elif st == "down":
-                            issues.append(dict(severity="warn", code="TRANSIT_PATH_DOWN", entity="route", ref=r["id"],
-                                               title="中转路径上有互联不可用",
-                                               detail=nm + " 到 " + str(n) + " 的中转链里存在非 active 的互联"))
-                        elif st == "nontransit":
-                            issues.append(dict(severity="warn", code="ROUTE_VIA_NON_TRANSIT", entity="route", ref=r["id"],
-                                               title="中转链里存在未开启中转的 VPC",
-                                               detail=nm + " 到 " + str(n) + " 的路径中，某一跳 VPC 没有勾选「允许作为中转」"))
-        if str(n) not in ("0.0.0.0/0", "::/0"):
-            inside = False
-            for arr in vnets.values():
-                for x in arr:
-                    try:
-                        if n.subnet_of(x) or x.subnet_of(n):
-                            inside = True
-                            break
-                    except Exception:
-                        pass
-                if inside:
-                    break
-            if not inside:
+            elif r.get("status") == "active":
+                issue = _route_issue(r, n, routes_by_vpc, link_by_id, vmap, landing_ids)
+                if issue:
+                    issues.append(issue)
+                for vid in landing_ids:
+                    if n in source_prefixes[vid]:
+                        dest_links.setdefault((owner["id"], vid), set()).add(str(r["link_id"]))
+        if r.get("status") == "active" and n.prefixlen:
+            if not space.ranges.covering(n) and not space.ranges.starts_in(n):
                 issues.append(dict(severity="warn", code="ROUTE_STALE_DEST", entity="route", ref=r["id"],
                                    title="路由目的网段不属于任何 VPC: " + str(n),
                                    detail=nm + " 的这条路由可能指向本地/对端网关；如果是对端 VPC 改过网段，"
                                           "请把它改成新网段，否则流量会黑洞"))
     # ---------- 路由前缀冲突：同 VPC 内前缀包含、但下一跳不同 ----------
     # 例：10.0.0.0/8 → 专线，同时 10.1.0.0/16 → 对等连接。明细会被汇总覆盖，去程和回程可能不一致。
-    for vid, own_routes in routes_by_vpc.items():
-        act = [r for r in own_routes if r.get("status") == "active" and _net(r.get("dest_cidr"))]
+    for vid, act in routes_by_vpc.items():
         for i in range(len(act)):
             for j in range(i + 1, len(act)):
-                a, b = act[i], act[j]
-                na, nb = _net(a.get("dest_cidr")), _net(b.get("dest_cidr"))
-                if na is None or nb is None or na == nb:
+                (a, na), (b, nb) = act[i], act[j]
+                if na.version != nb.version or not na.prefixlen or not nb.prefixlen or na == nb:
                     continue
-                if str(na) in ("0.0.0.0/0", "::/0") or str(nb) in ("0.0.0.0/0", "::/0"):
-                    continue
-                try:
-                    nested = na.subnet_of(nb) or nb.subnet_of(na)
-                except Exception:
-                    nested = False
-                if not nested:
+                if not na.overlaps(nb):
                     continue
                 ka, kb = _route_next_key(a), _route_next_key(b)
                 if ka == kb or ka == ("gw", "") or kb == ("gw", ""):
@@ -1574,7 +1673,7 @@ def analyze(vpcs, subnets, links=None, devices=None, routes=None):
                                           "无论设备按最长匹配还是按汇总转发，去程与回程都可能走不同链路；"
                                           "请改成同一出口，或把明细路由收敛到汇总路由"))
     asym_seen = set()
-    # 每条 active 互联，两端都必须各有一条指向对端 VPC 网段、下一跳为本互联的路由
+    # 仅检查已登记的双向路由，互联本身不要求两端必须配路由。
     for l in (links or []):
         if l.get("status") != "active":
             continue
@@ -1591,18 +1690,8 @@ def analyze(vpcs, subnets, links=None, devices=None, routes=None):
         # 去回程不对称：A→B 与 B→A 都配了路由，但下一跳不是同一条互联
         pair = tuple(sorted((va["id"], vb["id"])))
         if pair not in asym_seen:
-            a_dests = set()
-            b_dests = set()
-            for r in routes_by_vpc.get(va["id"], []):
-                if r.get("status") == "active" and r.get("link_id"):
-                    n = _net(r.get("dest_cidr"))
-                    if n is not None and any(n == p for p in (addr_nets.get(vb["id"]) or [])):
-                        a_dests.add(str(r["link_id"]))
-            for r in routes_by_vpc.get(vb["id"], []):
-                if r.get("status") == "active" and r.get("link_id"):
-                    n = _net(r.get("dest_cidr"))
-                    if n is not None and any(n == p for p in (addr_nets.get(va["id"]) or [])):
-                        b_dests.add(str(r["link_id"]))
+            a_dests = dest_links.get((va["id"], vb["id"]))
+            b_dests = dest_links.get((vb["id"], va["id"]))
             if a_dests and b_dests and a_dests != b_dests:
                 asym_seen.add(pair)
                 issues.append(dict(severity="warn", code="ROUTE_ASYMMETRIC", entity="link", ref=l["id"],
@@ -1615,19 +1704,20 @@ def analyze(vpcs, subnets, links=None, devices=None, routes=None):
         # 建互联不等于必须写路由，系统不催补建、也不报缺路由。
     # ---------- 设备：必须挂在一个存在的 VPC 下，IP 必须落在它的网段/子网里 ----------
     submap = {s["id"]: s for s in subnets}
-    sn = {s["id"]: _net(s["cidr"]) for s in subnets}
     used_ip = {}
     for d in (devices or []):
         dname = "设备 " + str(d["name"])
         is_cepe = bool(str(d.get("cepe") or "").strip())
+        raw_ip = str(d.get("ip") or "").strip()
+        addr = _ip_host(raw_ip)
+        legacy_ipv6("device", d["id"], dname, ("主机地址", addr))
         vpc = vmap.get(d.get("vpc_id"))
         if vpc is None:
             issues.append(dict(severity="error", code="DEVICE_NO_VPC", entity="device", ref=d["id"],
                                title=dname + " 没有所属 VPC",
                                detail="设备必须挂在一个存在的 VPC 下，否则它不属于任何一张网络"))
             continue
-        addr = (_ip_host if is_cepe else _ip)(d.get("ip")) if str(d.get("ip") or "").strip() else None
-        if str(d.get("ip") or "").strip() and addr is None:
+        if raw_ip and addr is None:
             issues.append(dict(severity="error", code="DEVICE_IP_BAD", entity="device", ref=d["id"],
                                title=dname + " 的管理 IP 非法", detail=str(d.get("ip"))))
         if addr is not None:
@@ -1655,21 +1745,29 @@ def analyze(vpcs, subnets, links=None, devices=None, routes=None):
                                    title=dname + " 的 IP 不在所属子网内",
                                    detail=str(addr) + " 不属于 " + str(s["cidr"]) +
                                           "，这个地址在子网外根本无法通信"))
-        elif addr is not None and not is_cepe:
+            else:
+                special = _special_ip(addr, sn.get(sid))
+                if special:
+                    issues.append(dict(severity="warn", code="DEVICE_IP_SPECIAL", entity="device", ref=d["id"],
+                                       title=dname + " 使用了子网的" + special,
+                                       detail=str(addr) + " 是 " + str(sn[sid]) + " 的" + special +
+                                              "，不宜用作主机地址，请核实"))
+        elif not is_cepe:
             own_nets = vnets.get(d["vpc_id"]) or []
-            if not any(_ip_in(addr, x) for x in own_nets):
+            if addr is not None and not any(_ip_in(addr, x) for x in own_nets):
                 issues.append(dict(severity="error", code="DEVICE_IP_OUT_OF_VPC", entity="device", ref=d["id"],
                                    title=dname + " 的 IP 不在所属 VPC 内",
                                    detail=str(addr) + " 不属于 " + " / ".join(str(x) for x in own_nets)))
             issues.append(dict(severity="warn", code="DEVICE_NO_SUBNET", entity="device", ref=d["id"],
                                title=dname + " 只挂了 VPC，没有落到子网",
-                               detail="有 IP 却没有子网归属，无法判断它接在哪一段上"))
+                               detail="请为设备指定子网，以便核实它的网络归属"))
     order = {"error": 0, "warn": 1}
     issues.sort(key=lambda x: (order.get(x["severity"], 9), x["code"]))
     return issues
 
 
-def build_data():
+def build_data(include_issues=True):
+    """读取一致快照；仅导出原始记录时可关闭体检，此时 issues 为空、诊断计数为零。"""
     conn = db()
     try:
         conn.execute("BEGIN")
@@ -1684,7 +1782,7 @@ def build_data():
         meta = {r["k"]: r["v"] for r in conn.execute("SELECT k,v FROM meta")}
     finally:
         conn.close()
-    issues = analyze(vpcs, subnets, links, devices, routes)
+    issues = analyze(vpcs, subnets, links, devices, routes) if include_issues else []
     stats = dict(
         vpcs=len(vpcs), subnets=len(subnets), links=len(links), res_pools=len(res_pools),
         devices=len(devices), routes=len(routes),
@@ -1698,96 +1796,217 @@ def build_data():
 # Excel / WPS / Numbers 会把 = + - @ 开头的单元格当公式执行。
 # VPC 名称、备注这些字段是用户自己填的，导出时必须以文本形式落地，
 # 否则别人拿导出的 CSV 一打开，=HYPERLINK(...) 或 =cmd|... 就可能被触发。
-_CSV_DANGEROUS = ("=", "+", "-", "@", "\t", "\r", "\n")
+_CSV_DANGEROUS = ("=", "+", "-", "@", "'", "\t", "\r", "\n")
+_CSV_ESCAPE = "vpc-ipam/1"
 
 
 def _csv_safe(v):
-    if isinstance(v, str) and v and v[0] in _CSV_DANGEROUS:
+    # 同时转义原本就以单引号开头的内容，避免导回时和保护符混淆。
+    if isinstance(v, str) and (v.startswith(_CSV_DANGEROUS) or v.lstrip().startswith(_CSV_DANGEROUS)):
         return "'" + v
     return v
 
 
-class _SafeWriter:
-    """包一层 csv.writer，写每一行前把危险单元格转成文本。"""
+def _write_csv_row(buf, row):
+    # 注释只认未加引号的行首 #，让 #1机房 之类的名称仍是数据。
+    quote = csv.QUOTE_ALL if row and str(row[0]).lstrip().startswith("#") else csv.QUOTE_MINIMAL
+    csv.writer(buf, quoting=quote).writerow(row)
 
-    def __init__(self, f):
-        self._w = csv.writer(f)
+
+class _SafeWriter:
+    """在导出表中标记可逆的文本转义；手写、旧版 CSV 的单引号保持原意。"""
+
+    def __init__(self, buf):
+        self.buf = buf
+
+    def header(self, row):
+        _write_csv_row(self.buf, row + ["文本转义"])
 
     def writerow(self, row):
-        self._w.writerow([_csv_safe(v) for v in row])
+        _write_csv_row(self.buf, [_csv_safe(v) for v in row] + [_CSV_ESCAPE])
 
 
 def csv_export(what):
-    data = build_data()
+    data = build_data(include_issues=False)
     buf = io.StringIO()
     w = _SafeWriter(buf)
     vm = {v["id"]: v["name"] for v in data["vpcs"]}
+    lm = {link["id"]: link for link in data["links"]}
     if what == "vpcs":
-        w.writerow(["名称", "主网段", "地域", "租户", "环境", "允许中转", "云厂商",
-                    "云上 VPC ID", "状态", "备注", "扩展网段", "路由域"])
+        pools = {p["id"]: p["name"] for p in data["res_pools"]}
+        w.header(["名称", "主网段", "地域", "租户", "环境", "允许中转", "云厂商",
+                  "云上 VPC ID", "状态", "备注", "扩展网段", "路由域", "资源池"])
         for v in data["vpcs"]:
             w.writerow([v["name"], v["cidr"], v["region"], v["tenant"], v["env"],
                         1 if v.get("transit") else 0,
                         v["cloud"], v["cloud_id"], v["status"], v["notes"], v.get("ext_cidr", ""),
-                        v.get("routing_domain", "")])
+                        v.get("routing_domain", ""), pools.get(v.get("res_pool_id"), "")])
     elif what == "subnets":
-        w.writerow(["VPC", "名称", "网段", "可用区", "用途", "备注"])
+        w.header(["VPC", "名称", "网段", "可用区", "用途", "备注"])
         for s in data["subnets"]:
             w.writerow([vm.get(s["vpc_id"], ""), s["name"], s["cidr"], s["az"], s["purpose"], s["notes"]])
     elif what == "routes":
-        lm = {l["id"]: l for l in data["links"]}
-        w.writerow(["VPC", "目的网段", "互联", "下一跳", "度量", "状态", "备注"])
+        w.header(["VPC", "目的网段", "互联", "下一跳", "度量", "状态", "备注",
+                  "下一跳类型", "互联 ID", "对端 VPC"])
         for rt in data["routes"]:
-            l = lm.get(rt["link_id"]) or {}
-            lname = (l.get("name") or "") if l else ""
-            w.writerow([vm.get(rt["vpc_id"], ""), rt["dest_cidr"], lname, rt["next_hop"],
-                        rt["metric"], rt["status"], rt["notes"]])
+            lid = rt["link_id"]
+            link = lm.get(lid, {})
+            a, b = link.get("a_vpc_id"), link.get("b_vpc_id")
+            peer = b if rt["vpc_id"] == a else a if rt["vpc_id"] == b else None
+            w.writerow([vm.get(rt["vpc_id"], ""), rt["dest_cidr"], link.get("name", ""),
+                        "" if lid else rt["next_hop"], rt["metric"], rt["status"], rt["notes"],
+                        "互联" if lid else "网关", lid or "", vm.get(peer, "")])
     elif what == "devices":
-        sm = {s["id"]: s["name"] for s in data["subnets"]}
-        w.writerow(["名称", "类型", "VPC", "子网", "IP", "型号", "状态", "横向偏移", "纵向偏移", "备注"])
+        sm = {s["id"]: s for s in data["subnets"]}
+        w.header(["名称", "类型", "VPC", "子网", "IP", "型号", "状态", "横向偏移", "纵向偏移", "备注",
+                  "子网网段", "受管角色", "互联 ID", "互联类型", "A 端 VPC", "B 端 VPC"])
         for d in data["devices"]:
-            w.writerow([d["name"], d["kind"], vm.get(d["vpc_id"], ""), sm.get(d["subnet_id"], "") or "",
-                        d["ip"], d["model"], d["status"], d["dx"], d["dy"], d["notes"]])
+            subnet = sm.get(d["subnet_id"], {})
+            link = lm.get(d.get("link_id"), {})
+            w.writerow([d["name"], d["kind"], vm.get(d["vpc_id"], ""), subnet.get("name", ""),
+                        d["ip"], d["model"], d["status"], d["dx"], d["dy"], d["notes"],
+                        subnet.get("cidr", ""), d.get("cepe", ""), d.get("link_id") or "",
+                        link.get("kind", ""), vm.get(link.get("a_vpc_id"), ""),
+                        vm.get(link.get("b_vpc_id"), "")])
     else:
         cem = {}
         for d in data["devices"]:
             if d.get("link_id") and d.get("cepe"):
                 cem.setdefault(d["link_id"], {})[d["cepe"]] = d.get("ip", "")
-        w.writerow(["名称", "类型", "A 端 VPC", "B 端 VPC", "带宽", "状态", "备注",
-                    "A 端 CE 地址", "A 端 PE 地址", "B 端 CE 地址", "B 端 PE 地址"])
+        w.header(["名称", "类型", "A 端 VPC", "B 端 VPC", "带宽", "状态", "备注",
+                  "A 端 CE 地址", "A 端 PE 地址", "B 端 CE 地址", "B 端 PE 地址", "互联 ID"])
         for l in data["links"]:
             cc = cem.get(l["id"], {})
             w.writerow([l["name"], l["kind"], vm.get(l["a_vpc_id"], ""), vm.get(l["b_vpc_id"], ""),
                         l["bandwidth"], l["status"], l["notes"],
-                        cc.get("a_ce", ""), cc.get("a_pe", ""), cc.get("b_ce", ""), cc.get("b_pe", "")])
+                        cc.get("a_ce", ""), cc.get("a_pe", ""), cc.get("b_ce", ""), cc.get("b_pe", ""),
+                        l["id"]])
     return "\ufeff" + buf.getvalue()
 
 
-def _sync_cepe_devices(conn, link_id, a_id, b_id, addrs):
-    """互联类型为 vpn / cn2_1124 / cloud_dedicated 时，为两端各自动建 CE、PE 两台 router 设备。
-    CE/PE 设备只挂 VPC、不挂子网；地址就是用户填的四个地址（合法 IPv4，可带 /掩码 如 192.0.2.250/30，不要求属于 VPC 网段）。"""
+def _cepe_issues(link_by_id, devices):
+    """按互联和角色核对设备，既检查缺失，也保留所有重复、错端和非法记录。"""
+    slots = {}
+    for d in devices:
+        lid, role = d.get("link_id"), d.get("cepe")
+        if lid is None and not role:
+            continue
+        link = link_by_id.get(lid)
+        if not link or link.get("kind") not in CEPE_KINDS or role not in CEPE_KEYS:
+            yield dict(severity="error", code="CEPE_INVALID", entity="device", ref=d["id"],
+                       title="设备 " + str(d.get("name")) + " 的 CE/PE 关联无效",
+                       detail="请核对互联 #%s 的类型、是否存在及端点角色 %s" % (lid, role or "（空）"))
+            continue
+        slots.setdefault((lid, role), []).append(d)
+    for link in link_by_id.values():
+        if link.get("kind") not in CEPE_KINDS:
+            continue
+        lid = link["id"]
+        for role in CEPE_KEYS:
+            rows = slots.get((lid, role), [])
+            label = "互联 #%s「%s」%s" % (lid, link.get("name", ""), CEPE_LABELS[role])
+            ref = dict(severity="error", entity="link", ref=lid)
+            if not rows:
+                yield dict(ref, code="CEPE_MISSING", title=label + " 缺失", detail="请在互联中补齐端点地址")
+            elif len(rows) > 1:
+                yield dict(ref, code="CEPE_DUPLICATE", title=label + " 重复",
+                           detail="同一个角色对应多台设备：" + "、".join("#%s" % d["id"] for d in rows))
+            owner = link.get(role[0] + "_vpc_id")
+            for d in rows:
+                which = "设备 #%s「%s」" % (d["id"], d.get("name"))
+                if d.get("vpc_id") != owner:
+                    yield dict(ref, code="CEPE_WRONG_SIDE", title=label + " 所属 VPC 错误",
+                               detail=which + " 应挂在 VPC #%s" % owner)
+                if d.get("kind") != "router" or d.get("subnet_id") is not None:
+                    yield dict(ref, code="CEPE_INVALID", title=label + " 设备类型或子网错误",
+                               detail=which + " 应为不挂子网的 router")
+                if _cepe_ip(d.get("ip")) is None:
+                    yield dict(ref, code="CEPE_BAD_IP", title=label + " 地址缺失或非法",
+                               detail=which + " 必须有合法的 IPv4 地址，可带掩码")
+
+
+_TRANSIT_VALUES = {
+    "": 0, "0": 0, "0.0": 0, "false": 0, "no": 0, "off": 0, "否": 0,
+    "1": 1, "1.0": 1, "true": 1, "yes": 1, "on": 1, "是": 1,
+}
+
+
+def _transit_value(raw):
+    flag = "" if raw is None else str(raw).strip().lower()
+    if flag not in _TRANSIT_VALUES:
+        raise ValueError("允许中转应为 1、0、布尔值或留空，不能是: " + flag)
+    return _TRANSIT_VALUES[flag]
+
+
+def _write_int(raw, label):
     try:
-        a_id = int(a_id); b_id = int(b_id)
-    except (TypeError, ValueError):
-        pass
+        value = int(str(raw))
+    except ValueError:
+        raise ValueError(label + "必须是整数") from None
+    if not -(1 << 63) <= value < (1 << 63):
+        raise ValueError(label + "超出整数范围")
+    return value
+
+
+def _write_id(raw):
+    if raw in (None, "", "null"):
+        return None
+    value = _write_int(raw, "ID")
+    if value <= 0:
+        raise ValueError("ID 必须是正整数")
+    return value
+
+
+def _write_address(raw, previous, label, *, network=False, allow_empty=False):
+    """网段写网络地址；设备保留主机位和可选前缀。旧 IPv6 原样回传不算改地址。"""
+    value = "" if raw is None else str(raw).strip()
+    if not value:
+        if allow_empty:
+            return ""
+        raise ValueError(label + "必填")
+    net = _net(value)
+    if net is not None:
+        if net.version == 4:
+            return str(net) if network else _cepe_ip(value)
+        if value == str(previous or "").strip():
+            return previous
+    raise ValueError(label + "必须是合法的 IPv4" + (" 网段" if network else " 地址（可带掩码）"))
+
+
+def _check_device_name(conn, vid, name, exclude_id=None):
+    if conn.execute("SELECT 1 FROM devices WHERE vpc_id=? AND trim(name)=? AND id<>?",
+                    (vid, name.strip(), exclude_id or 0)).fetchone():
+        raise ValueError("该 VPC 里已有同名设备: " + name)
+
+
+def _managed_device(device):
+    return device["link_id"] is not None or bool(device["cepe"])
+
+
+def _sync_cepe_devices(conn, link_id, a_id, b_id, addrs):
+    """按互联和角色同步系统字段。设备名只在创建时生成，备注留给用户。"""
+    existing = {}
+    for d in conn.execute("SELECT * FROM devices WHERE link_id=?", (link_id,)):
+        role = d["cepe"]
+        if role not in CEPE_KEYS or role in existing:
+            raise ValueError("该互联已有非法或重复的 CE/PE 角色，请先核对体检结果")
+        existing[role] = d
     vmap = {r["id"]: r["name"] for r in conn.execute(
-        "SELECT id,name FROM vpcs WHERE id IN (?,?)", (a_id, b_id)).fetchall()}
-    lname = conn.execute("SELECT name FROM links WHERE id=?", (link_id,)).fetchone()["name"]
+        "SELECT id,name FROM vpcs WHERE id IN (?,?)", (a_id, b_id))}
     new_ids = []
-    for ck in CEPE_KEYS:
-        own_id = a_id if ck.startswith("a_") else b_id
-        peer_id = b_id if ck.startswith("a_") else a_id
-        nm = ("CE" if ck.endswith("ce") else "PE") + "-" + vmap.get(own_id, "?") + "-" + vmap.get(peer_id, "?")
-        old = conn.execute("SELECT id FROM devices WHERE link_id=? AND cepe=?", (link_id, ck)).fetchone()
+    for role in CEPE_KEYS:
+        own, peer = (a_id, b_id) if role.startswith("a_") else (b_id, a_id)
+        old = existing.get(role)
+        previous = old["ip"] if old else None
+        ip = _write_address(addrs.get(role, previous), previous, CEPE_LABELS[role] + " 地址")
+        name = old["name"] if old else role[2:].upper() + "-" + vmap[own] + "-" + vmap[peer]
+        _check_device_name(conn, own, name, old["id"] if old else None)
         if old:
-            conn.execute("UPDATE devices SET name=?, notes=?, ip=?, vpc_id=?, kind='router', subnet_id=NULL WHERE id=?",
-                         (nm, "互联「" + lname + "」的 " + CEPE_LABELS[ck] + " 地址（自动生成）", addrs[ck], own_id, old["id"]))
+            conn.execute("UPDATE devices SET ip=?, vpc_id=?, kind='router', subnet_id=NULL WHERE id=?",
+                         (ip, own, old["id"]))
         else:
-            cur = conn.execute(
-                "INSERT INTO devices(name,kind,vpc_id,subnet_id,ip,model,status,notes,dx,dy,link_id,cepe)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                (nm, "router", own_id, None, addrs[ck], "", "active",
-                 "互联「" + lname + "」的 " + CEPE_LABELS[ck] + " 地址（自动生成）", 0, 0, link_id, ck))
+            cur = conn.execute("INSERT INTO devices(name,kind,vpc_id,ip,link_id,cepe)"
+                               " VALUES(?,'router',?,?,?,?)", (name, own, ip, link_id, role))
             new_ids.append(cur.lastrowid)
     for nid in new_ids:
         d = conn.execute("SELECT vpc_id FROM devices WHERE id=?", (nid,)).fetchone()
@@ -1805,222 +2024,197 @@ def _sync_cepe_devices(conn, link_id, a_id, b_id, addrs):
         conn.execute("UPDATE devices SET dx=?,dy=? WHERE id=?", (dx, dy, nid))
 
 
-def save_entity(entity, payload):
-    table = TABLE.get(entity)
-    fields = FIELDS.get(entity)
-    if not table or not fields:
-        return False, "未知实体"
-    data = {}
-    for k in fields:
-        if k in payload:
-            data[k] = payload[k]
-    for k in ("vpc_id", "a_vpc_id", "b_vpc_id"):
-        if k in data and data[k] in ("", None, "null"):
-            data[k] = None
-    # 只校验本次真正提交的字段：改名这类局部更新不该被「网段非法」拦下
-    if entity == "vpc":
-        if "name" in data and not str(data.get("name") or "").strip():
-            return False, "VPC 名称必填"
-        base_cidr = data.get("cidr")
-        base_ext = data.get("ext_cidr")
-        if payload.get("id") and ("cidr" in data or "ext_cidr" in data):
-            c0 = db()
-            try:
-                old = c0.execute("SELECT cidr,ext_cidr FROM vpcs WHERE id=?",
-                                 (payload["id"],)).fetchone()
-            finally:
-                c0.close()
-            if old is not None:
-                if "cidr" not in data:
-                    base_cidr = old["cidr"]
-                if "ext_cidr" not in data:
-                    base_ext = old["ext_cidr"]
-        if "cidr" in data:
-            n0 = _net(data.get("cidr"))
-            if n0 is None:
-                return False, "VPC 主网段非法"
-            data["cidr"] = str(n0)
-        if "ext_cidr" in data:
-            raw_ext = str(data.get("ext_cidr") or "").strip()
-            if raw_ext:
-                ne = _net(raw_ext)
-                if ne is None:
-                    return False, "VPC 扩展网段非法"
-                data["ext_cidr"] = str(ne)
-            else:
-                data["ext_cidr"] = ""
-        np = _net(base_cidr) if base_cidr else None
-        ne = _net(base_ext) if base_ext else None
-        if not payload.get("id") and np is None:
-            return False, "VPC 主网段必填"
-        if np is not None and ne is not None and np.overlaps(ne):
-            return False, "VPC 扩展网段不能和主网段重叠"
-        if "transit" in data:
-            data["transit"] = 1 if str(data.get("transit")) in ("1", "true", "True", "on") else 0
-    if entity == "subnet":
-        if "cidr" in data and _net(data.get("cidr")) is None:
-            return False, "子网网段非法"
-        if "vpc_id" in data and not data.get("vpc_id"):
-            return False, "子网必须归属某个 VPC"
-    if entity == "res_pool":
-        if "name" in data and not str(data.get("name") or "").strip():
-            return False, "资源池名称必填"
-        if "name" in data:
-            data["name"] = str(data.get("name")).strip()
-    if entity == "route":
-        # 局部更新（比如只改 status）先用库里旧值补齐，再整体校验
-        if payload.get("id"):
-            c0 = db()
-            try:
-                old = c0.execute("SELECT * FROM routes WHERE id=?", (payload["id"],)).fetchone()
-            finally:
-                c0.close()
-            if old is not None:
-                for k in ("vpc_id", "dest_cidr", "link_id", "next_hop", "metric", "status"):
-                    if k not in data:
-                        data[k] = old[k]
-        if not data.get("vpc_id"):
-            return False, "路由必须归属某个 VPC"
-        n = _net(data.get("dest_cidr"))
-        if n is None:
-            return False, "目的网段非法"
-        data["dest_cidr"] = str(n)
-        if "link_id" in data and data["link_id"] in ("", None, "null", 0, "0"):
-            data["link_id"] = None
-        if not data.get("link_id") and not str(data.get("next_hop") or "").strip():
-            return False, "不选互联时必须填写下一跳地址/网关"
-        if "metric" in data:
-            try:
-                data["metric"] = int(data["metric"])
-            except (TypeError, ValueError):
-                return False, "metric 必须是整数"
-        if "status" not in data:
-            data["status"] = "active"
+def _check_subnet(conn, row, old):
+    vid = row["vpc_id"]
+    if old and old["vpc_id"] != vid and conn.execute(
+            "SELECT 1 FROM devices WHERE subnet_id=?", (old["id"],)).fetchone():
+        raise ValueError("该子网下已有设备，不能直接移动到其他 VPC；请先调整设备归属")
+    # 历史记录可能保留主机位、点分掩码或裸 IP，不能只比较数据库原文。
+    net = _net(row["cidr"])
+    others = conn.execute("SELECT cidr FROM subnets WHERE vpc_id=? AND trim(name)=? AND id<>?",
+                          (vid, row["name"].strip(), old.get("id", 0)))
+    if net and any(_net(s["cidr"]) == net for s in others):
+        raise ValueError("该 VPC 已有同名同网段的子网: " + str(net))
+
+
+def _check_device(conn, row, old, payload):
+    managed = old and _managed_device(old)
+    if ("cepe" in payload and payload["cepe"] != old.get("cepe", "")) or (
+            "link_id" in payload and _write_id(payload["link_id"]) != old.get("link_id")):
+        raise ValueError("CE/PE 角色和关联互联只能通过互联维护")
+    if managed:
+        if any(row[k] != old[k] for k in ("vpc_id", "subnet_id", "kind", "ip")):
+            raise ValueError("CE/PE 设备的归属、类型和地址只能通过互联维护")
+    else:
+        vid = row["vpc_id"]
+        if not conn.execute("SELECT 1 FROM subnets WHERE vpc_id=?", (vid,)).fetchone():
+            raise ValueError("该 VPC 还没有子网，不能往里面加设备；请先在「子网」页创建子网")
+        if row.get("subnet_id") and not conn.execute(
+                "SELECT 1 FROM subnets WHERE id=? AND vpc_id=?", (row["subnet_id"], vid)).fetchone():
+            raise ValueError("设备的子网不存在或不属于所选 VPC")
+    _check_device_name(conn, row["vpc_id"], row["name"], old.get("id"))
+
+
+def _prepare_route(conn, row, old, vpc, data):
+    vid = vpc["id"]
+    dest = _net(row["dest_cidr"])
+    if dest is not None:
+        if dest in (_net(vpc["cidr"]), _net(vpc["ext_cidr"])):
+            raise ValueError("目的网段不能是本 VPC 自己的网段")
+        others = conn.execute("SELECT dest_cidr FROM routes WHERE vpc_id=? AND id<>?",
+                              (vid, old.get("id", 0)))
+        if any(_net(r["dest_cidr"]) == dest for r in others):
+            raise ValueError("该 VPC 已有到 " + str(dest) + " 的路由（同一目的只允许一条）")
+    if "metric" in data:
+        data["metric"] = _write_int(data["metric"], "metric ")
+    if row.get("link_id"):
+        link = conn.execute("SELECT * FROM links WHERE id=?", (row["link_id"],)).fetchone()
+        if not link:
+            raise ValueError("下一跳互联不存在")
+        if vid not in (link["a_vpc_id"], link["b_vpc_id"]):
+            raise ValueError("该互联不连接所选 VPC")
+        data["next_hop"] = ""  # 清掉旧网关，包括表单中已隐藏但仍提交的值
+    else:
+        hop = str(row.get("next_hop") or "").strip()
+        if not hop:
+            raise ValueError("不选互联时必须填写下一跳地址/网关")
+        # 允许 NVA 等手填网关名称，而不是把所有下一跳强制当作 IP。
+        host = hop.lstrip("[").split("]", 1)[0].split("/", 1)[0].split("%", 1)[0]
+        if isinstance(_ip(host), ipaddress.IPv6Address):
+            if old.get("link_id") or hop != str(old.get("next_hop") or "").strip():
+                raise ValueError("下一跳仅支持 IPv4 地址或网关名称")
+            hop = old["next_hop"]
+        data["next_hop"] = hop
+
+
+def _check_link(conn, row, old):
+    a, b = row.get("a_vpc_id"), row.get("b_vpc_id")
+    ok, err = _link_guard(conn, a, b, exclude_id=old.get("id"))
+    if not ok:
+        raise ValueError(err)
+    if old and (a, b) != (old["a_vpc_id"], old["b_vpc_id"]):
+        count = conn.execute("SELECT COUNT(*) FROM routes WHERE link_id=?", (old["id"],)).fetchone()[0]
+        if count:
+            raise ValueError("该互联下已有 %d 条静态路由，不能直接改两端；请先删除这些路由，"
+                             "或保留两端另建一条互联" % count)
+
+
+def _prepare_save(conn, entity, data, old, payload):
+    """只写入本次提交的字段；涉及多字段的规则必须看合并后的值。"""
+    for field in ("vpc_id", "a_vpc_id", "b_vpc_id", "subnet_id", "res_pool_id", "link_id"):
+        if field in data:
+            if field in ("subnet_id", "res_pool_id", "link_id") and data[field] in (0, "0"):
+                data[field] = None
+            data[field] = _write_id(data[field])
+    if "name" in data:
+        data["name"] = str(data["name"] or "").strip()
+    if entity == "subnet" and not old:
+        data.setdefault("name", "")
     if entity == "link":
-        if not data.get("a_vpc_id") or not data.get("b_vpc_id"):
-            return False, "两端 VPC 都必须选择"
-        if str(data.get("a_vpc_id")) == str(data.get("b_vpc_id")):
-            return False, "两端不能是同一个 VPC"
-        if "kind" in data:
-            kind = str(data.get("kind") or "").strip()
-            if not kind:
-                return False, "互联类型必填"
-            if len(kind) > 40:
-                return False, "互联类型不能超过 40 个字符"
-            data["kind"] = kind
-        if not str(data.get("name") or "").strip():
+        if not old and not data.get("name"):
             data["name"] = "link"
-    conn = db()
+        if "kind" in data:
+            data["kind"] = str(data["kind"] or "").strip()
+            if not data["kind"]:
+                raise ValueError("互联类型必填")
+            if len(data["kind"]) > 40:
+                raise ValueError("互联类型不能超过 40 个字符")
+    if entity == "vpc":
+        if "transit" in data:
+            data["transit"] = _transit_value(data["transit"])
+        if "ext_cidr" in data:
+            data["ext_cidr"] = _write_address(data["ext_cidr"], old.get("ext_cidr"), "VPC 扩展网段",
+                                              network=True, allow_empty=True)
+    if entity in ("vpc", "subnet", "route"):
+        field = "dest_cidr" if entity == "route" else "cidr"
+        if not old or field in data:
+            label = {"vpc": "VPC 主网段", "subnet": "子网网段", "route": "目的网段"}[entity]
+            data[field] = _write_address(data.get(field), old.get(field), label, network=True)
+    if entity == "device" and "ip" in data and not (old and _managed_device(old)):
+        data["ip"] = _write_address(data["ip"], old.get("ip"), "设备 IP", allow_empty=True)
+
+    row = {**old, **data}
+    if entity in ("vpc", "res_pool", "device"):
+        label = {"vpc": "VPC", "res_pool": "资源池", "device": "设备"}[entity]
+        name = str(row.get("name") or "").strip()
+        if not name:
+            raise ValueError(label + " 名称必填")
+        if entity != "device" and conn.execute(
+                "SELECT 1 FROM " + TABLE[entity] + " WHERE trim(name)=? AND id<>?",
+                (name, old.get("id", 0))).fetchone():
+            raise ValueError("已有同名" + label + ": " + name)
+    if entity in ("device", "subnet", "route"):
+        vpc = conn.execute("SELECT * FROM vpcs WHERE id=?", (row.get("vpc_id"),)).fetchone()
+        if not vpc:
+            raise ValueError("必须归属一个存在的 VPC")
+        if entity == "device":
+            _check_device(conn, row, old, payload)
+        elif entity == "subnet":
+            _check_subnet(conn, row, old)
+        else:
+            _prepare_route(conn, row, old, vpc, data)
+    elif entity == "vpc":
+        main, extra = _net(row["cidr"]), _net(row.get("ext_cidr"))
+        if main and extra and main.version == extra.version and main.overlaps(extra):
+            raise ValueError("VPC 扩展网段不能和主网段重叠")
+    elif entity == "link":
+        _check_link(conn, row, old)
+        if not data and row.get("kind") not in CEPE_KINDS:
+            raise ValueError("该互联类型不使用 CE/PE 地址")
+    return row
+
+
+def _save_entity(conn, entity, payload):
+    table = TABLE[entity]
+    data = {k: payload[k] for k in FIELDS[entity] if k in payload}
+    addresses = {k: payload[k] for k in CEPE_KEYS if k in payload} if entity == "link" else {}
+    if not data and not addresses:
+        raise ValueError("没有可保存的字段")
+    if any(isinstance(value, (list, dict)) for value in data.values()):
+        raise ValueError("字段值不能是数组或对象")
+    rid = _write_id(payload.get("id"))
+    old = {}
+    if rid is not None:
+        result = conn.execute("SELECT * FROM " + table + " WHERE id=?", (rid,)).fetchone()
+        if result is None:
+            raise ValueError("记录不存在或已被删除")
+        old = dict(result)
+    row = _prepare_save(conn, entity, data, old, payload)
+    if old:
+        if data:  # 允许仅修改互联的某个 CE/PE 地址
+            sets = ", ".join(k + "=?" for k in data)
+            conn.execute("UPDATE " + table + " SET " + sets + " WHERE id=?", list(data.values()) + [rid])
+    else:
+        if entity == "vpc":
+            data["created_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+        cols, ph = ", ".join(data), ", ".join("?" for _ in data)
+        rid = conn.execute("INSERT INTO " + table + "(" + cols + ") VALUES(" + ph + ")",
+                           list(data.values())).lastrowid
+    if entity == "link":
+        if row.get("kind") in CEPE_KINDS:
+            _sync_cepe_devices(conn, rid, row["a_vpc_id"], row["b_vpc_id"], addresses)
+        elif old.get("kind") in CEPE_KINDS:
+            conn.execute("DELETE FROM devices WHERE link_id=?", (rid,))
+    return rid
+
+
+def save_entity(entity, payload):
+    if not isinstance(entity, str) or entity not in TABLE:
+        return False, "未知实体"
+    if not isinstance(payload, dict):
+        return False, "保存数据必须是对象"
     try:
-        # 新建设备要求目标 VPC 已有子网：拓扑里点不进去，API 直连也不许绕过
-        if entity == "device" and not payload.get("id"):
-            vid0 = data.get("vpc_id")
-            if not vid0:
-                return False, "设备必须归属某个 VPC"
-            nsub = conn.execute("SELECT COUNT(*) c FROM subnets WHERE vpc_id=?",
-                                (vid0,)).fetchone()["c"]
-            if not nsub:
-                return False, "该 VPC 还没有子网，不能往里面加设备；请先在「子网」页创建子网"
-        rid0 = payload.get("id")
-        if entity == "route":
-            vp = conn.execute("SELECT * FROM vpcs WHERE id=?", (data.get("vpc_id"),)).fetchone()
-            if vp is None:
-                return False, "VPC 不存在"
-            own_nets = [n for n in (_net(vp["cidr"]), _net(vp["ext_cidr"])) if n is not None]
-            if any(str(n) == data["dest_cidr"] for n in own_nets):
-                return False, "目的网段不能是本 VPC 自己的网段"
-            if data.get("link_id"):
-                lk = conn.execute("SELECT * FROM links WHERE id=?", (data["link_id"],)).fetchone()
-                if lk is None:
-                    return False, "下一跳互联不存在"
-                if str(data["vpc_id"]) not in (str(lk["a_vpc_id"]), str(lk["b_vpc_id"])):
-                    return False, "该互联不连接所选 VPC"
-            dup = conn.execute("SELECT id FROM routes WHERE vpc_id=? AND dest_cidr=? AND id<>?",
-                               (data["vpc_id"], data["dest_cidr"], rid0 or 0)).fetchone()
-            if dup:
-                return False, "该 VPC 已有到 " + data["dest_cidr"] + " 的路由（同一目的只允许一条）"
-        if "name" in data:
-            nm = str(data.get("name") or "").strip()
-            if entity == "res_pool":
-                hit = conn.execute("SELECT id FROM res_pools WHERE name=? AND id<>?",
-                                   (nm, rid0 or 0)).fetchone()
-                if hit:
-                    return False, "已有同名资源池: " + nm
-            if entity == "vpc":
-                hit = conn.execute("SELECT id FROM vpcs WHERE name=? AND id<>?",
-                                   (nm, rid0 or 0)).fetchone()
-                if hit:
-                    return False, "已有同名 VPC: " + nm
-            if entity == "device":
-                hit = conn.execute("SELECT id FROM devices WHERE name=? AND vpc_id=? AND id<>?",
-                                   (nm, data.get("vpc_id"),
-                                    rid0 or 0)).fetchone()
-                if hit:
-                    return False, "该 VPC 里已有同名设备: " + nm
-        if entity == "link":
-            if rid0:
-                old = conn.execute("SELECT * FROM links WHERE id=?", (rid0,)).fetchone()
-                if old and (str(old["a_vpc_id"]) != str(data.get("a_vpc_id")) or
-                            str(old["b_vpc_id"]) != str(data.get("b_vpc_id"))):
-                    cnt = conn.execute("SELECT COUNT(*) c FROM routes WHERE link_id=?",
-                                       (rid0,)).fetchone()["c"]
-                    if cnt:
-                        return False, ("该互联下已有 " + str(cnt) + " 条静态路由，不能直接改两端；"
-                                       "请先删除这些路由，或保留两端另建一条互联")
-            ok, err = _link_guard(conn, data.get("a_vpc_id"), data.get("b_vpc_id"),
-                                  exclude_id=payload.get("id"))
-            if not ok:
-                return False, err
-            oldrow = conn.execute("SELECT * FROM links WHERE id=?", (payload.get("id"),)).fetchone() if payload.get("id") else None
-            ekind = str(data.get("kind") if "kind" in data else (oldrow["kind"] if oldrow else "")).strip()
-            ea = data.get("a_vpc_id") if "a_vpc_id" in data else (oldrow["a_vpc_id"] if oldrow else None)
-            eb = data.get("b_vpc_id") if "b_vpc_id" in data else (oldrow["b_vpc_id"] if oldrow else None)
-            cepe_addrs = None
-            if ekind in CEPE_KINDS:
-                cepe_addrs = {}
-                for ck in CEPE_KEYS:
-                    cv = str(payload.get(ck) or "").strip()
-                    if not cv and oldrow is not None:
-                        ex = conn.execute("SELECT ip FROM devices WHERE link_id=? AND cepe=?",
-                                          (payload.get("id"), ck)).fetchone()
-                        if ex:
-                            cv = str(ex["ip"] or "").strip()
-                    if not cv:
-                        return False, CEPE_LABELS[ck] + " 地址必填：互联类型为 " + ekind + " 时必须填写 2 个 CE 地址和 2 个 PE 地址"
-                    norm = _cepe_ip(cv)
-                    if norm is None:
-                        return False, CEPE_LABELS[ck] + " 不是合法的 IPv4 地址: " + cv
-                    cepe_addrs[ck] = norm
-        with WRITE_LOCK:
-            rid = payload.get("id")
-            if rid:
-                sets = ", ".join(k + "=?" for k in data)
-                if not sets:
-                    return False, "没有可更新的字段"
-                cur = conn.execute("UPDATE " + table + " SET " + sets + " WHERE id=?",
-                                   list(data.values()) + [rid])
-                if not cur.rowcount:
-                    return False, "记录不存在或已被删除"
-                new_id = rid
-            else:
-                if entity == "vpc":
-                    data["created_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-                cols = ", ".join(data)
-                ph = ", ".join("?" for _ in data)
-                cur = conn.execute("INSERT INTO " + table + "(" + cols + ") VALUES(" + ph + ")",
-                                   list(data.values()))
-                new_id = cur.lastrowid
-            if entity == "link":
-                if cepe_addrs is not None:
-                    _sync_cepe_devices(conn, new_id, ea, eb, cepe_addrs)
-                else:
-                    conn.execute("DELETE FROM devices WHERE link_id=? AND cepe<>''", (new_id,))
-            conn.commit()
-        return True, new_id
+        # 读旧值、判重、主记录与端点写入共用一次写事务；异常退出统一回滚。
+        with WRITE_LOCK, closing(db()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rid = _save_entity(conn, entity, payload)
+        return True, rid
+    except ValueError as e:
+        return False, str(e)
     except sqlite3.IntegrityError as e:
         return False, "数据库约束冲突: " + str(e)
-    finally:
-        conn.close()
+    except OverflowError:
+        return False, "字段值超出整数范围"
 
 
 # 没有表头时按这个顺序逐列取；有表头时按表头列名取（见 import_csv）
@@ -2029,6 +2223,14 @@ IMPORT_COLS = {
                "notes", "ext_cidr", "routing_domain", "status"],
     "subnet": ["vpc", "name", "cidr", "az", "purpose", "notes"],
     "device": ["name", "kind", "vpc", "subnet", "ip", "model", "status", "notes", "dx", "dy"],
+}
+
+# 这些新增关系只按表头读取，避免挤占旧的无表头位置（含历史角色占位）。
+_MANAGED_COLS = ("cepe", "link_id", "link_kind", "link_a", "link_b")
+_IMPORT_EXTRA = {
+    "vpc": {"res_pool"},
+    "subnet": set(),
+    "device": {"subnet_cidr", *_MANAGED_COLS},
 }
 
 # 表头列名 → 内部字段名。导出文件带表头，这样导出的 CSV 能直接导回去。
@@ -2041,6 +2243,9 @@ IMPORT_ALIAS = {
     "cloud": "cloud", "cloud_id": "cloud_id", "ext_cidr": "ext_cidr",
     "routing_domain": "routing_domain", "dx": "dx", "dy": "dy",
     "transit": "transit", "allow_transit": "transit",
+    "res_pool": "res_pool", "res_pool_name": "res_pool", "subnet_cidr": "subnet_cidr",
+    "cepe": "cepe", "link_id": "link_id", "link_kind": "link_kind",
+    "a_vpc": "link_a", "b_vpc": "link_b",
 }
 
 # 中文表头 → 内部字段名，和 IMPORT_ALIAS 一起组成识别表。
@@ -2054,6 +2259,9 @@ IMPORT_ALIAS_CN = {
     "路由域": "routing_domain", "可用区": "az", "用途": "purpose",
     "类型": "kind", "设备类型": "kind", "型号": "model", "状态": "status",
     "子网": "subnet", "子网名称": "subnet", "横向偏移": "dx", "纵向偏移": "dy",
+    "资源池": "res_pool", "资源池名称": "res_pool", "子网网段": "subnet_cidr", "子网cidr": "subnet_cidr",
+    "受管角色": "cepe", "互联id": "link_id", "互联类型": "link_kind",
+    "a端vpc": "link_a", "b端vpc": "link_b", "文本转义": "_escape",
     "带宽": "bandwidth", "a端": "a", "b端": "b", "目的网段": "dest_cidr",
     "下一跳": "next_hop", "度量": "metric", "互联": "link",
 }
@@ -2073,36 +2281,39 @@ for _k, _v in list(IMPORT_ALIAS.items()) + list(IMPORT_ALIAS_CN.items()):
 # 模板列顺序。比 IMPORT_COLS 少 dx/dy 这种拓扑私有字段，人能直接填。
 TEMPLATE_HEADS = {
     "vpc": ["名称", "主网段", "地域", "租户", "环境", "允许中转", "云厂商",
-            "云上 VPC ID", "备注", "扩展网段", "路由域"],
+            "云上 VPC ID", "备注", "扩展网段", "路由域", "资源池"],
     "subnet": ["VPC", "名称", "网段", "可用区", "用途", "备注"],
-    "device": ["名称", "类型", "VPC", "子网", "IP", "型号", "状态", "备注"],
+    "device": ["名称", "类型", "VPC", "子网", "IP", "型号", "状态", "备注", "子网网段"],
 }
 
 # 示例行必须用 # 注释掉：导入器会跳过 # 开头的行。
 # 旧版弹窗把示例行预填进文本框，用户直接点「导入」会真的建出一个 biz-e-prod。
 TEMPLATE_DEMO = {
-    "vpc": "biz-e-prod,10.0.144.0/20,华东1,业务E,prod,0,aliyun,vpc-xxxxxx,新业务E生产,10.1.144.0/20,",
+    "vpc": "biz-e-prod,10.0.144.0/20,华东1,业务E,prod,0,aliyun,vpc-xxxxxx,新业务E生产,10.1.144.0/20,,",
     "subnet": "biz-e-prod,web,10.0.144.0/24,az1,应用层,",
-    "device": "sw-e-01,switch,biz-e-prod,web,10.0.144.10,S5560,active,接入交换机",
+    "device": "sw-e-01,switch,biz-e-prod,web,10.0.144.10,S5560,active,接入交换机,10.0.144.0/24",
 }
 
 TEMPLATE_TIPS = {
     "vpc": [
         "一行一个 VPC。「名称」和「主网段」必填，主网段直接写边界网段，如 10.0.144.0/20。",
         "「环境」填 prod / test / dev；所有 VPC 平等，不区分中心或边缘。",
-        "「允许中转」填 1 表示允许作为中转；「扩展网段」可选，没有就留空。",
+        "「允许中转」填 1 表示允许中转，填 0 或留空表示不允许；「扩展网段」可选。",
+        "「资源池」可选；请先建好对应的资源池，再填写其唯一名称。",
         "「路由域」可选，留空为 default；不同域表示 NAT / VRF 隔离。",
         "「云厂商」可填 aliyun / tencent / aws / huawei / idc；「云上 VPC ID」是云上 VPC 的实例 ID。",
     ],
     "subnet": [
         "一行一个子网。「VPC」列填 VPC 的「名字」或「网段」，该 VPC 必须已经在台账里。",
+        "子网名称可以留空；同一 VPC 下名称和规范网段都相同的记录会跳过。",
         "子网网段要落在所属 VPC 的主网段或扩展网段内，否则体检会报 SUBNET_OUT_OF_VPC。",
         "「可用区」填 AZ，「用途」填 web / app / db / mgmt 之类，都是自由文本。",
     ],
     "device": [
         "一行一台设备。「VPC」列填 VPC 名字或网段，该 VPC 必须已经有子网才能放设备。",
         "「类型」只能是 firewall / router / switch / server（也认「防火墙/路由器/交换机/服务器」）。",
-        "「子网」填该 VPC 下的子网名，可以留空；IP 留空也能建，之后在界面上补。",
+        "同名或空名子网请填「子网网段」；子网名和网段都留空表示不挂子网。",
+        "IP 可填 IPv4 地址（可带前缀）或留空；受管 CE/PE 请在互联页创建，不按普通设备导入。",
         "「状态」填 active / standby / offline。",
     ],
 }
@@ -2117,7 +2328,8 @@ def template_csv(entity):
     buf.write("# vpc-ipam 批量导入模板 · " + entity.upper() + "\n")
     for tip in TEMPLATE_TIPS.get(entity, []):
         buf.write("# " + tip + "\n")
-    buf.write("# 以 # 开头的行都是说明，导入时自动跳过。同名记录已存在时跳过，不覆盖。\n")
+    buf.write('# 以 # 开头的是说明；首列数据如 "#1机房" 请加双引号。已有记录跳过，不覆盖。\n')
+    buf.write("# 网段仅支持 IPv4，会自动对齐到网段边界。\n")
     buf.write("# 填完直接存成 .xlsx 上传，或「另存为 CSV」上传，两种都认。\n")
     buf.write(",".join(heads) + "\n")
     buf.write("# " + TEMPLATE_DEMO.get(entity, "") + "\n")
@@ -2149,8 +2361,12 @@ def xlsx_rows(raw):
     只实现导入需要的这一小块 OOXML（sharedStrings / inlineStr / 数字单元格）。
     不引 openpyxl 是为了保住「零依赖、一个 python3 就能跑」这个卖点。
     """
+    from decimal import Decimal, InvalidOperation
+
     with zipfile.ZipFile(io.BytesIO(raw)) as zf:
         names = zf.namelist()
+        if sum(item.file_size for item in zf.infolist() if item.filename.endswith(".xml")) > 2 * MAX_IMPORT_BODY:
+            raise OverflowError("工作簿 XML 解压后超过 64 MiB，请拆分后再上传")
         sheet_path = None
         rid = ""
         try:
@@ -2195,9 +2411,15 @@ def xlsx_rows(raw):
 
         sheet = ET.fromstring(zf.read(sheet_path))
         rows = []
+        chars = 0
         for row in sheet.iter():
             if _local(row.tag) != "row":
                 continue
+            number = int(row.get("r", len(rows) + 1))
+            if number <= len(rows) or number > 1048576:
+                raise ValueError("工作表行号无效")
+            # 在预演 CSV 中留空行，保留工作表原始行号；避免把第 8 行误报为第 2 行。
+            rows.extend([[]] * (number - len(rows) - 1))
             cells = {}
             for c in row:
                 if _local(c.tag) != "c":
@@ -2208,7 +2430,9 @@ def xlsx_rows(raw):
                         col = col * 26 + (ord(ch.upper()) - 64)
                     else:
                         break
-                col = max(col, 1) - 1
+                if col > 16384:
+                    raise ValueError("工作表列号无效")
+                col = col - 1 if col else len(cells)
                 t = c.attrib.get("t", "")
                 val = ""
                 if t == "inlineStr":
@@ -2223,221 +2447,325 @@ def xlsx_rows(raw):
                             val = shared[int(val)]
                         except (ValueError, IndexError):
                             val = ""
-                cells[col] = str(val).strip()
-            if not any(cells.values()):
-                continue
-            rows.append([cells.get(i, "") for i in range(max(cells) + 1)])
+                    elif val and t in ("", "n"):
+                        # Excel 数值 1 / 1.0 / 1E0 等价，不对文本格强行做浮点转换。
+                        try:
+                            numeric = Decimal(val)
+                            if numeric in (0, 1):
+                                val = str(int(numeric))
+                        except (InvalidOperation, ValueError):
+                            pass
+                cells[col] = val
+                chars += len(val)
+            width = max(cells, default=-1) + 1
+            chars += width
+            if chars > MAX_IMPORT_BODY:
+                raise OverflowError("展开后的表格超过 32 MiB，请拆分后再上传")
+            rows.append([cells.get(i, "") for i in range(width)] if any(cells.values()) else [])
         return rows
 
 
 def rows_to_csv(rows):
     """把二维表写回 CSV 文本，好复用 import_csv 的表头识别和逐行校验。"""
     buf = io.StringIO()
-    w = csv.writer(buf)
-    for r in rows:
-        w.writerow(r)
+    for row in rows:
+        if not row:
+            buf.write("\n")
+        elif str(row[0]).startswith("# ") and _CSV_ESCAPE not in row:
+            # 模板说明和示例均以「# 空格」开头；不可给示例加引号后当成数据。
+            buf.write(str(row[0]).replace("\n", " ").replace("\r", " ") + "\n")
+        else:
+            _write_csv_row(buf, row)
     return buf.getvalue()
 
 
-def import_csv(entity, text, dry_run=False):
-    """按行导入；vpc / subnet 列用名字或网段引用已有记录。"""
+def _import_fields(entity, head, parts):
+    """按本实体的白名单取列。只有带版本标记的导出行才解码文本保护符。"""
+    if head:
+        row = {k: parts[i] if i < len(parts) else "" for i, k in enumerate(head) if k}
+        if row.pop("_escape", "") == _CSV_ESCAPE:
+            return {k: v[1:] if v.startswith("'") and _csv_safe(v[1:]) == v else v
+                    for k, v in row.items()}
+        return {k: v.strip() for k, v in row.items()}
+
+    cols = IMPORT_COLS[entity]
+    parts = [p.strip() for p in parts]
+    if entity == "vpc" and len(parts) > 5:
+        # 只有旧角色、旧列数或「空占位 + 布尔值」才左移，不能吞掉非法中转值。
+        flag = parts[5].lower()
+        legacy = flag in ("hub", "spoke") or len(parts) == len(cols) + 1
+        if not flag and len(parts) > 6 and parts[6] and parts[6].lower() in _TRANSIT_VALUES:
+            legacy = True
+        if legacy:
+            parts.pop(5)
+    if len(parts) > len(cols):
+        raise ValueError("字段过多，最多 " + str(len(cols)) + " 列")
+    return dict(zip(cols, parts + [""] * (len(cols) - len(parts))))
+
+
+def _import_net(value, label):
+    net = _net(value)
+    if net is None or net.version != 4:
+        raise ValueError(label + "非法，仅支持 IPv4: " + value)
+    return net
+
+
+def _import_vpc(row, pools):
+    if not row.get("name", "").strip():
+        raise ValueError("名称为空")
+    main = _import_net(row.get("cidr", ""), "主网段")
+    row["cidr"] = str(main)
+    if row.get("ext_cidr", "").strip():
+        extra = _import_net(row["ext_cidr"], "扩展网段")
+        if main.overlaps(extra):
+            raise ValueError("扩展网段不能和主网段重叠")
+        row["ext_cidr"] = str(extra)
+    else:
+        row["ext_cidr"] = ""
+    row["transit"] = _transit_value(row.get("transit"))
+    pool = row.pop("res_pool", "").strip()
+    if pool:
+        ids = pools.get(pool, [])
+        if len(ids) != 1:
+            raise ValueError(("多个同名资源池: " if ids else "找不到资源池，请先创建: ") + pool)
+        row["res_pool_id"] = ids[0]
+    row["created_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+    row["status"] = row.get("status") or "active"
+
+
+def _import_vpc_id(ref, by_name, by_cidr):
+    candidates = by_name.get(ref.strip())
+    if not candidates:
+        net = _net(ref)
+        if net is not None and net.version != 4:
+            raise ValueError("VPC 网段仅支持 IPv4: " + ref)
+        candidates = by_cidr.get(str(net), set())
+    if len(candidates) != 1:
+        reason = "对应多个 VPC，请填写唯一 VPC 名称: " if candidates else "找不到 VPC: "
+        raise ValueError(reason + ref)
+    return next(iter(candidates))
+
+
+def _check_managed_endpoint(conn, row, fields):
+    """ID 只供原库对账；跨库按两端名称和类型认互联，A/B 方向反过来也可核对。"""
+    role = fields["cepe"]
+    kind = fields["link_kind"]
+    a, b = fields["link_a"], fields["link_b"]
+    if role not in CEPE_KEYS or not a or not b or a == b or kind not in CEPE_KINDS:
+        raise ValueError("受管 CE/PE 缺少有效角色、互联类型或两端 VPC，请核对互联")
+    if row["kind"] != "router" or row.get("subnet") or row.get("subnet_cidr") or not row["ip"]:
+        raise ValueError("受管 CE/PE 必须是有 IPv4 地址且不挂子网的路由器")
+    links = conn.execute(
+        "SELECT l.*, a.name AS a_name FROM links l JOIN vpcs a ON l.a_vpc_id=a.id "
+        "JOIN vpcs b ON l.b_vpc_id=b.id WHERE l.kind=? "
+        "AND ((a.name=? AND b.name=?) OR (a.name=? AND b.name=?))",
+        (kind, a, b, b, a)).fetchall()
+    if len(links) != 1:
+        raise ValueError(("匹配到多条互联，请核对: " if links else "找不到受管互联，请先重建: ") + a + " ↔ " + b)
+    link = links[0]
+    if link["a_name"] != a:
+        role = ("b" if role[0] == "a" else "a") + role[1:]
+    endpoints = conn.execute("SELECT * FROM devices WHERE link_id=? AND cepe=?",
+                             (link["id"], role)).fetchall()
+    owner = link[role[0] + "_vpc_id"]
+    if (len(endpoints) != 1 or owner != row["vpc_id"] or endpoints[0]["vpc_id"] != owner
+            or endpoints[0]["subnet_id"] or endpoints[0]["kind"] != "router"
+            or _cepe_ip(endpoints[0]["ip"]) != row["ip"]):
+        raise ValueError("受管 CE/PE 缺失或归属、IP 与互联不符，请在互联页核对")
+
+
+def _import_device(conn, row, subnets):
+    """返回 True 表示已匹配自动生成的端点，仅跳过，不覆盖或另建普通设备。"""
+    if not row.get("name", "").strip():
+        raise ValueError("设备名称为空")
+    kind = (row.get("kind") or "switch").strip().lower()
+    row["kind"] = {"防火墙": "firewall", "路由器": "router", "交换机": "switch",
+                   "服务器": "server"}.get(kind, kind)
+    if row["kind"] not in ("firewall", "router", "switch", "server"):
+        raise ValueError("设备类型只能是 firewall/router/switch/server")
+    ip = row.get("ip", "").strip()
+    row["ip"] = _cepe_ip(ip) if ip else ""
+    if row["ip"] is None:
+        raise ValueError("设备 IP 仅支持合法 IPv4 地址（可带前缀）或留空: " + ip)
+    managed = {k: row.pop(k, "").strip() for k in _MANAGED_COLS}
+    if any(managed.values()):
+        _check_managed_endpoint(conn, row, managed)
+        return True
+    notes = row.get("notes", "")
+    if row["kind"] == "router" and notes.startswith("互联「") and any(
+            notes.endswith("」的 " + label + " 地址（自动生成）") for label in CEPE_LABELS.values()):
+        raise ValueError("旧版受管 CE/PE 缺少互联信息，请在互联页重建或使用新版导出表核对")
+    if not subnets:
+        raise ValueError("该 VPC 还没有子网，不能导入设备")
+    name = row.pop("subnet", "").strip()
+    cidr = row.pop("subnet_cidr", None)
+    if cidr:
+        cidr = str(_import_net(cidr, "子网网段"))
+    if name or cidr:
+        matches = [sid for sid, sname, net in subnets
+                   if (not name or name == sname) and (not cidr or cidr == net)]
+        if not matches:
+            raise ValueError("该 VPC 下找不到匹配的子网: " + name + " " + (cidr or ""))
+        if len(matches) != 1:
+            raise ValueError("匹配到多个子网，请填写能唯一定位的子网名称和子网网段")
+        row["subnet_id"] = matches[0]
+    elif cidr is None and any(not sname for _, sname, _ in subnets):
+        raise ValueError("该 VPC 有空名子网，请补「子网网段」列；明确不挂载时两列都留空")
+    row["status"] = row.get("status") or "active"
+    for key in ("dx", "dy"):
+        if not row.get(key):
+            row.pop(key, None)
+    return False
+
+
+def _import_records(conn, entity, head, records, errors, skipped):
+    # 同一事务内建索引。旧库未对齐的 CIDR 也按规范值匹配，既不改旧值也不重复新增。
+    by_name, by_cidr, subnets, pools = {}, {}, {}, {}
+    seen = set()
+    for v in conn.execute("SELECT id,name,cidr,ext_cidr FROM vpcs"):
+        by_name.setdefault(v["name"].strip(), set()).add(v["id"])
+        if entity != "vpc":
+            for raw in (v["cidr"], v["ext_cidr"]):
+                net = _net(raw)
+                if net is not None:
+                    by_cidr.setdefault(str(net), set()).add(v["id"])
+    if entity == "vpc":
+        seen.update(by_name)
+        for p in conn.execute("SELECT id,name FROM res_pools"):
+            pools.setdefault(p["name"].strip(), []).append(p["id"])
+    else:
+        for s in conn.execute("SELECT id,vpc_id,name,cidr FROM subnets"):
+            vid, name, cidr = s["vpc_id"], s["name"].strip(), str(_net(s["cidr"]))
+            if entity == "device":
+                subnets.setdefault(vid, []).append((s["id"], name, cidr))
+            else:
+                seen.add((vid, name, cidr))
+    if entity == "device":
+        seen.update((d["vpc_id"], d["name"].strip()) for d in conn.execute("SELECT vpc_id,name FROM devices"))
+
+    inserted = 0
+    for idx, parts in records:
+        try:
+            row = _import_fields(entity, head, parts)
+            name = row.get("name", "").strip()
+            if entity == "vpc":
+                _import_vpc(row, pools)
+                key = name
+            else:
+                vid = _import_vpc_id(row.pop("vpc", ""), by_name, by_cidr)
+                row["vpc_id"] = vid
+                if entity == "subnet":
+                    row.setdefault("name", "")
+                    row["cidr"] = str(_import_net(row.get("cidr", ""), "子网网段"))
+                    key = (vid, name, row["cidr"])
+                else:
+                    if _import_device(conn, row, subnets.get(vid, [])):
+                        skipped.append(idx)
+                        continue
+                    key = (vid, name)
+            if key in seen:
+                skipped.append(idx)
+                continue
+            # 即使以后新增了表头别名，写库也只取当前实体的字段。
+            keys = [k for k in FIELDS[entity] if k in row]
+            if entity == "vpc":
+                keys.append("created_at")
+            conn.execute("INSERT INTO " + TABLE[entity] + "(" + ", ".join(keys) + ") VALUES(" +
+                         ", ".join("?" for _ in keys) + ")", [row[k] for k in keys])
+            inserted += 1
+            seen.add(key)
+        except ValueError as exc:
+            errors.append({"line": idx, "error": str(exc)})
+        except sqlite3.IntegrityError as exc:
+            errors.append({"line": idx, "error": "约束冲突: " + str(exc)})
+    return inserted
+
+
+# csv.field_size_limit 是进程级选项，串行保护解析阶段并及时恢复；不让默认 128 KiB
+# 把上限内的大字段误报为 CSV 格式错误。
+_CSV_READ_LOCK = threading.Lock()
+
+
+def import_csv(entity, text, dry_run=False, *, worksheet_rows=False):
+    """CSV 按原文起始行定位；工作簿每条记录占一行，包括空行和多行单元格。"""
     cols = IMPORT_COLS.get(entity)
     if not cols:
         return {"ok": False, "error": "不支持的导入类型", "inserted": 0, "errors": []}
     lines = io.StringIO(str(text).lstrip("\ufeff"), newline="")
     parsed = []
     line_no = 1
-    for first in lines:
-        start_line = line_no
-        if not first.strip() or first.lstrip().startswith("#"):
-            line_no += 1
-            continue
-        # reader 自行消费带引号字段中的换行，注释仅在记录起始处识别。
-        reader = csv.reader(chain((first,), lines), strict=True)
+    with _CSV_READ_LOCK:
+        old_limit = csv.field_size_limit(MAX_IMPORT_BODY)
         try:
-            parts = next(reader)
+            for first in lines:
+                start_line = line_no
+                if not first.strip() or first.lstrip().startswith("#"):
+                    line_no += 1
+                    continue
+                # reader 自行消费带引号字段中的换行，注释仅在记录起始处识别。
+                reader = csv.reader(chain((first,), lines), strict=True)
+                parts = next(reader)
+                parsed.append((start_line, parts))
+                line_no += 1 if worksheet_rows else reader.line_num
         except csv.Error as exc:
-            return {"ok": False, "inserted": 0, "skipped": 0, "dry_run": dry_run,
+            return {"ok": False, "inserted": 0, "skipped": 0, "skipped_lines": [], "dry_run": dry_run,
                     "error": "CSV 格式错误", "errors": [{"line": start_line, "error": str(exc)}]}
-        parsed.append((start_line, [p.strip() for p in parts]))
-        line_no += reader.line_num
+        finally:
+            csv.field_size_limit(old_limit)
 
     head = None
-    if parsed:
-        # 表头不一定在第一行：用户在 Excel 模板顶上另加一行标题很常见，
-        # 所以在前 5 行里找第一列是 名称/名字/VPC/name 的那行当表头，它前面的一律当说明丢掉。
-        for hi in range(min(len(parsed), 5)):
-            first = parsed[hi][1]
-            mapped = [_ALIAS_ALL.get(_hdr_key(c), "") for c in first]
-            # 认表头的条件：至少两列能认出，且里面有「名称」或「VPC」列。
-            # 不要求第一列就是名称——用户可能在 Excel 里把列拖乱了顺序。
-            if sum(1 for m in mapped if m) >= 2 and ("name" in mapped or "vpc" in mapped):
-                head = mapped
-                parsed = parsed[hi + 1:]
-                break
+    allowed = set(cols) | _IMPORT_EXTRA[entity] | {"_escape"}
+    for hi, (number, parts) in enumerate(parsed[:5]):
+        mapped = [_ALIAS_ALL.get(_hdr_key(c)) for c in parts]
+        head_keys = [k for k in mapped if k in allowed]
+        if len(head_keys) < 2 or not ("name" in head_keys or "vpc" in head_keys):
+            continue
+        head = [k if k in allowed else None for k in mapped]
+        used = set()
+        for k, title in zip(head, parts):
+            if k and k in used:
+                msg = "表头重复列: " + title
+                return {"ok": False, "inserted": 0, "skipped": 0, "skipped_lines": [], "dry_run": dry_run,
+                        "error": msg, "errors": [{"line": number, "error": msg}]}
+            used.add(k)
+        parsed = parsed[hi + 1:]
+        break
 
-    rows, errors = [], []
-    for idx, parts in parsed:
-        if head:
-            # 有表头：按列名取，认不出的列直接忽略（导出文件里可能有 status / dx / dy 这些）
-            row = {}
-            for i, canon in enumerate(head):
-                # 空值也要保留：name 这类 NOT NULL 且没有默认值的列如果整列丢掉，
-                # INSERT 时会直接报约束冲突（真实库里有名字为空的子网）
-                if canon and i < len(parts):
-                    row[canon] = parts[i]
+    errors, skipped = [], []
+    with closing(db()) as conn, WRITE_LOCK:
+        conn.execute("BEGIN IMMEDIATE")
+        inserted = _import_records(conn, entity, head, parsed, errors, skipped)
+        if dry_run:
+            conn.rollback()
         else:
-            if entity == "vpc" and len(parts) > 5:
-                # 旧版无表头的第六列是角色，只消费后丢弃；当前第六列为允许中转。
-                # 旧表头的角色列则和其他未知列一样忽略，不进入数据库/API。
-                flag = parts[5].lower()
-                flags = {"", "0", "1", "true", "false", "yes", "no", "on", "off", "是", "否"}
-                legacy = flag not in flags or len(parts) == len(cols) + 1
-                if not flag and len(parts) > 6 and parts[6].lower() in flags - {""}:
-                    legacy = True
-                if legacy:
-                    parts = parts[:5] + parts[6:]
-            if len(parts) > len(cols):
-                errors.append({"line": idx, "error": "字段过多，最多 " + str(len(cols)) + " 列"})
-                continue
-            parts = parts + [""] * (len(cols) - len(parts))
-            row = dict(zip(cols, parts))
-        rows.append((idx, row))
-
-    conn = db()
-    try:
-        inserted = 0
-        skipped = []
-        with WRITE_LOCK:
-            conn.execute("BEGIN IMMEDIATE")
-            vpc_by_name = {}
-            vpc_by_cidr = {}
-            if entity in ("subnet", "device"):
-                for v in conn.execute("SELECT id,name,cidr,ext_cidr FROM vpcs"):
-                    vpc_by_name[v["name"]] = v["id"]
-                    for raw in (v["cidr"], v["ext_cidr"]):
-                        net = _net(raw)
-                        if net is not None:
-                            vpc_by_cidr.setdefault(str(net), set()).add(v["id"])
-            for line_no, row in rows:
-                payload = dict(row)
-                if entity in ("subnet", "device"):
-                    ref = payload.pop("vpc", "")
-                    vid = vpc_by_name.get(ref)
-                    if vid is None:
-                        candidates = vpc_by_cidr.get(str(_net(ref)), set())
-                        if len(candidates) != 1:
-                            reason = "网段对应多个 VPC，请填写唯一 VPC 名称: " if candidates else "找不到 VPC: "
-                            errors.append({"line": line_no, "error": reason + ref})
-                            continue
-                        vid = next(iter(candidates))
-                    payload["vpc_id"] = vid
-                if entity == "vpc":
-                    if not str(payload.get("name") or "").strip():
-                        errors.append({"line": line_no, "error": "名称为空"})
-                        continue
-                    pn0 = _net(payload.get("cidr"))
-                    if pn0 is None:
-                        errors.append({"line": line_no, "error": "网段非法: " + str(payload.get("cidr"))})
-                        continue
-                    raw_ext = str(payload.get("ext_cidr") or "").strip()
-                    if raw_ext:
-                        ne0 = _net(raw_ext)
-                        if ne0 is None:
-                            errors.append({"line": line_no, "error": "扩展网段非法: " + raw_ext})
-                            continue
-                        if pn0.overlaps(ne0):
-                            errors.append({"line": line_no, "error": "扩展网段不能和主网段重叠"})
-                            continue
-                        payload["ext_cidr"] = str(ne0)
-                    else:
-                        payload["ext_cidr"] = ""
-                    payload["transit"] = 1 if str(payload.get("transit", "")).strip().lower() in (
-                        "1", "true", "yes", "on", "是") else 0
-                    payload["created_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-                    payload.setdefault("status", "active")
-                    payload["status"] = payload.get("status") or "active"
-                elif entity == "subnet":
-                    if _net(payload.get("cidr")) is None:
-                        errors.append({"line": line_no, "error": "网段非法: " + str(payload.get("cidr"))})
-                        continue
-                elif entity == "device":
-                    if not conn.execute("SELECT COUNT(*) c FROM subnets WHERE vpc_id=?",
-                                        (vid,)).fetchone()["c"]:
-                        errors.append({"line": line_no, "error": "该 VPC 还没有子网，不能导入设备"})
-                        continue
-                    sref = str(payload.pop("subnet", "") or "").strip()
-                    if sref:
-                        sr = conn.execute(
-                            "SELECT id FROM subnets WHERE vpc_id=? AND name=?", (vid, sref)).fetchone()
-                        if not sr:
-                            errors.append({"line": line_no, "error": "该 VPC 下找不到子网: " + sref})
-                            continue
-                        payload["subnet_id"] = sr["id"]
-                    if not str(payload.get("name") or "").strip():
-                        errors.append({"line": line_no, "error": "设备名称为空"})
-                        continue
-                    k = str(payload.get("kind") or "switch").strip().lower()
-                    k = {"防火墙": "firewall", "路由器": "router", "交换机": "switch",
-                         "服务器": "server"}.get(k, k)
-                    if k not in ("firewall", "router", "switch", "server"):
-                        errors.append({"line": line_no, "error": "设备类型只能是 firewall/router/switch/server"})
-                        continue
-                    payload["kind"] = k
-                    payload["status"] = payload.get("status") or "active"
-                keys = [k for k in payload if k]
-                # 同名已存在就跳过（导入只增不改，绝不覆盖已有记录）
-                dup = False
-                if entity == "vpc":
-                    dup = conn.execute("SELECT 1 FROM vpcs WHERE name=?",
-                                       (payload.get("name"),)).fetchone() is not None
-                elif entity == "subnet":
-                    # 同一 VPC 里允许有多条同名（甚至同为空名）的子网，靠网段区分
-                    dup = conn.execute("SELECT 1 FROM subnets WHERE vpc_id=? AND name=? AND cidr=?",
-                                       (payload.get("vpc_id"), payload.get("name"),
-                                        payload.get("cidr"))).fetchone() is not None
-                elif entity == "device":
-                    dup = conn.execute("SELECT 1 FROM devices WHERE vpc_id=? AND name=?",
-                                       (payload.get("vpc_id"), payload.get("name"))).fetchone() is not None
-                if dup:
-                    skipped.append(line_no)
-                    continue
-                try:
-                    conn.execute(
-                        "INSERT INTO " + TABLE[entity] + "(" + ", ".join(keys) + ") VALUES(" +
-                        ", ".join("?" for _ in keys) + ")", [payload[k] for k in keys])
-                    inserted += 1
-                except sqlite3.IntegrityError as e:
-                    errors.append({"line": line_no, "error": "约束冲突: " + str(e)})
-            if dry_run:
-                # 预演：走完所有校验和插入，最后整体回滚，库一个字节都不变
-                conn.rollback()
-            else:
-                conn.commit()
-    finally:
-        conn.close()
+            conn.commit()
     return {"ok": True, "inserted": inserted, "skipped": len(skipped),
             "skipped_lines": skipped, "errors": errors, "dry_run": dry_run}
 
 
 def delete_entity(entity, rid):
-    table = TABLE.get(entity)
-    if not table:
+    if not isinstance(entity, str) or entity not in TABLE:
         return False, "未知实体"
-    conn = db()
     try:
-        with WRITE_LOCK:
-            cur = conn.execute("DELETE FROM " + table + " WHERE id=?", (rid,))
+        rid = _write_id(rid)
+        with WRITE_LOCK, closing(db()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if entity == "device":
+                device = conn.execute("SELECT link_id,cepe FROM devices WHERE id=?", (rid,)).fetchone()
+                if device and _managed_device(device):
+                    raise ValueError("CE/PE 设备不能单独删除，请通过互联维护")
+            cur = conn.execute("DELETE FROM " + TABLE[entity] + " WHERE id=?", (rid,))
             if not cur.rowcount:
-                return False, "记录不存在或已被删除"
-            conn.commit()
+                raise ValueError("记录不存在或已被删除")
         return True, None
-    finally:
-        conn.close()
+    except ValueError as e:
+        return False, str(e)
+    except sqlite3.IntegrityError as e:
+        return False, "数据库约束冲突: " + str(e)
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "vpc-ipam/1.0"
+    server_version = APP_NAME + "/" + VERSION
 
     def log_message(self, fmt, *args):
         pass
@@ -2488,6 +2816,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path)
         q = parse_qs(u.query)
+        if SMOKE_ID and u.path == "/api/smoke":
+            return self._send(200, {"instance": SMOKE_ID, "port": self.server.server_port,
+                                    "version": VERSION, "frozen": FROZEN})
         if u.path in ("/", "/index.html"):
             path = os.path.join(WEB_DIR, "index.html")
             if not os.path.exists(path):
@@ -2523,7 +2854,11 @@ class Handler(BaseHTTPRequestHandler):
         if self._cross_site():
             return self._send(403, {"ok": False,
                                     "error": "拒绝跨站请求：本服务没有鉴权，只接受本机页面发起的写操作"})
-        limit = MAX_EXPORT_BODY if u.path == "/api/topo/export" else MAX_BODY
+        limit = {
+            "/api/topo/export": MAX_EXPORT_BODY,
+            "/api/import_file": MAX_UPLOAD_BODY,
+            "/api/import": MAX_IMPORT_BODY,
+        }.get(u.path, MAX_BODY)
         try:
             body = self._body(limit)
         except (UnicodeError, ValueError):
@@ -2532,13 +2867,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(413, {"ok": False, "error": "请求体过大（上限 " + str(limit) + " 字节）"})
         if not isinstance(body, dict):
             return self._send(400, {"ok": False, "error": "请求必须是对象"})
+        if u.path in ("/api/save", "/api/delete", "/api/import", "/api/import_file"):
+            if not isinstance(body.get("entity"), str):
+                return self._send(400, {"ok": False, "error": "请选择操作对象"})
         if u.path == "/api/save":
-            ok, res = save_entity(body.get("entity"), body.get("data") or {})
+            ok, res = save_entity(body["entity"], body.get("data"))
             if ok:
                 return self._send(200, {"ok": True, "id": res})
             return self._send(400, {"ok": False, "error": res})
         if u.path == "/api/delete":
-            ok, err = delete_entity(body.get("entity"), body.get("id"))
+            ok, err = delete_entity(body["entity"], body.get("id"))
             if ok:
                 return self._send(200, {"ok": True})
             return self._send(400, {"ok": False, "error": err})
@@ -2546,9 +2884,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(410, {"ok": False, "error": "「一键挂到 HUB」功能已移除"})
         if u.path == "/api/topo/save":
             ok, res = save_positions(body.get("positions"))
-            if ok:
-                return self._send(200, {"ok": True, "saved": res})
-            return self._send(400, {"ok": False, "error": res})
+            return self._send(200 if ok else 400, {"ok": ok, **res})
         if u.path == "/api/meta":
             k = str(body.get("key") or "").strip()
             if not k:
@@ -2584,17 +2920,23 @@ class Handler(BaseHTTPRequestHandler):
             filename = "topology." + body["format"]
             return self._send(200, payload, mime, {"Content-Disposition": f'attachment; filename="{filename}"'})
         if u.path == "/api/import":
-            entity = (body.get("entity") or "").strip()
+            entity = str(body.get("entity") or "").strip()
             text = body.get("text") or ""
             if entity not in IMPORT_COLS:
                 return self._send(400, {"ok": False, "error": "entity 只能是 vpc / subnet / device"})
-            if not str(text).strip():
+            if not isinstance(text, str) or not text.strip():
                 return self._send(400, {"ok": False, "error": "内容为空"})
-            return self._send(200, import_csv(entity, text, dry_run=bool(body.get("dry_run"))))
+            dry_run = body.get("dry_run", False)
+            if not isinstance(dry_run, bool):
+                return self._send(400, {"ok": False, "error": "dry_run 必须是布尔值"})
+            worksheet = body.get("worksheet_rows", False)
+            if not isinstance(worksheet, bool):
+                return self._send(400, {"ok": False, "error": "worksheet_rows 必须是布尔值"})
+            return self._send(200, import_csv(entity, text, dry_run=dry_run, worksheet_rows=worksheet))
         if u.path == "/api/import_file":
             # 收上传的模板文件：.xlsx 用标准库解包，.csv/.txt 按编码猜。
             # 一律只做「预演」并把解析出来的 CSV 文本回给前端，用户在界面上确认后再走 /api/import 真正写入。
-            entity = (body.get("entity") or "").strip()
+            entity = str(body.get("entity") or "").strip()
             if entity not in IMPORT_COLS:
                 return self._send(400, {"ok": False, "error": "entity 只能是 vpc / subnet / device"})
             fname = str(body.get("filename") or "")
@@ -2602,25 +2944,38 @@ class Handler(BaseHTTPRequestHandler):
             if not b64:
                 return self._send(400, {"ok": False, "error": "没有收到文件内容"})
             try:
-                raw = base64.b64decode(b64)
+                raw = base64.b64decode(b64, validate=True)
             except Exception:
                 return self._send(400, {"ok": False, "error": "文件内容解码失败"})
+            if len(raw) > MAX_IMPORT_FILE:
+                return self._send(413, {"ok": False, "error": "原始文件超过 8 MiB，请拆分后再上传"})
             low = fname.lower()
             if low.endswith(".xls"):
                 return self._send(400, {"ok": False,
                                         "error": "不支持老版 .xls，请在 Excel 里另存为 .xlsx 或 CSV 再上传"})
+            worksheet = low.endswith((".xlsx", ".xlsm"))
             try:
-                if low.endswith(".xlsx") or low.endswith(".xlsm"):
+                if worksheet:
                     text = rows_to_csv(xlsx_rows(raw))
                 else:
                     text = decode_text_file(raw)
+            except OverflowError as e:
+                return self._send(413, {"ok": False, "error": str(e)})
             except Exception as e:
                 return self._send(400, {"ok": False, "error": "解析文件失败: " + str(e)})
             text = str(text).replace("\r\n", "\n")
             if not text.strip():
                 return self._send(400, {"ok": False, "error": "文件里没有可导入的内容"})
+            # 确认写入同一份预演文本；按实际 JSON 转义后的字节数校验（含工作表行号模式）。
+            payload = {"entity": entity, "text": text}
+            if worksheet:
+                payload["worksheet_rows"] = True
+            submit = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            if len(submit.encode("utf-8")) > MAX_IMPORT_BODY:
+                return self._send(413, {"ok": False, "error": "解析后的导入请求超过 32 MiB，请拆分后再上传"})
+            preview = import_csv(entity, text, dry_run=True, worksheet_rows=worksheet)
             return self._send(200, {"ok": True, "filename": fname, "text": text,
-                                    "preview": import_csv(entity, text, dry_run=True)})
+                                    "worksheet_rows": worksheet, "preview": preview})
         return self._send(404, {"error": "not found"})
 
 
@@ -2717,12 +3072,15 @@ def _reset_existing_db():
 
 
 def _bind_server(host, want_port, tries=20):
-    """端口被占用就顺延，避免用户重复双击时打不开。"""
+    """普通启动可顺延；冒烟只允许绑定指定端口，不能误测另一实例。"""
+    if not 0 <= want_port <= 65535:
+        raise ValueError("端口必须在 0 到 65535 之间")
     last = None
-    for i in range(tries):
+    for i in range(1 if SMOKE_ID else min(tries, 65536 - want_port)):
         port = want_port + i
         try:
-            return ThreadingHTTPServer((host, port), Handler), port
+            server = ThreadingHTTPServer((host, port), Handler)
+            return server, server.server_port
         except OSError as e:
             last = e
             continue
@@ -2737,6 +3095,9 @@ def main():
     ap.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
     args = ap.parse_args()
 
+    if not VERSION:
+        _fatal("读取版本资源 VERSION 失败：\n" + VERSION_ERROR)
+        return 1
     _log("启动 版本=" + VERSION + " frozen=" + str(FROZEN) + " 参数=" + repr(sys.argv[1:]))
     _log("数据目录=" + DB_PATH)
 
@@ -2762,7 +3123,7 @@ def main():
     try:
         srv, port = _bind_server(args.host, args.port)
     except Exception as e:
-        _fatal("端口 " + str(args.port) + " 起不来：\n" + str(e))
+        _fatal("无法监听 " + args.host + ":" + str(args.port) + "：\n" + str(e))
         return 1
 
     url = "http://" + args.host + ":" + str(port)
@@ -2776,7 +3137,13 @@ def main():
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
 
     try:
-        srv.serve_forever()
+        if SMOKE_ID:
+            # Windows 单文件包有父子两个进程；让子进程主动退出，父进程才能清理解包目录。
+            srv.timeout = 0.25
+            while os.path.isfile(os.path.join(_user_data_dir(), ".smoke-running")):
+                srv.handle_request()
+        else:
+            srv.serve_forever()
     except KeyboardInterrupt:
         _say("已停止")
     finally:

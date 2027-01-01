@@ -5,6 +5,7 @@ Only the explicitly supplied baseline copy is read, through SQLite mode=ro.
 All migrations and destructive FK/rollback probes run in auto-cleaned /tmp workspaces.
 """
 import argparse, base64, csv, hashlib, http.client, importlib.util, io, json, os, pathlib, re, shutil, sqlite3, sys, tempfile, traceback, zipfile
+from contextlib import closing
 from email.message import Message
 from xml.etree import ElementTree as ET
 
@@ -48,8 +49,8 @@ def snapshot(path, omit_role=False):
         conn.close()
 
 def backup(src, dest):
-    with sqlite3.connect(pathlib.Path(src).resolve().as_uri() + "?mode=ro", uri=True) as source:
-        with sqlite3.connect(dest) as target:
+    with closing(sqlite3.connect(pathlib.Path(src).resolve().as_uri() + "?mode=ro", uri=True)) as source:
+        with closing(sqlite3.connect(dest)) as target:
             source.backup(target)
 
 def equal(left, right, label):
@@ -63,10 +64,21 @@ def migrate_case(app, source, work, label):
     app.init_db()
     after = snapshot(target)
     assert "role" not in [r[0] for r in after["columns"]["vpcs"]], "physical role column remains"
-    equal(before, after, "all tables/columns/rows/sequence/FK/indexes")
+    # v1.4 explicitly adds precisely these constraints to a clean legacy database.
+    # Compare the full schema, not just a list of names: no old object may change.
+    added = [
+        ("index", "uq_links_pair", "links",
+         "CREATE UNIQUE INDEX uq_links_pair ON links(min(a_vpc_id,b_vpc_id),max(a_vpc_id,b_vpc_id))"),
+        ("index", "uq_devices_vpc_name", "devices",
+         "CREATE UNIQUE INDEX uq_devices_vpc_name ON devices(vpc_id,trim(name))"),
+        ("index", "uq_devices_link_cepe", "devices",
+         "CREATE UNIQUE INDEX uq_devices_link_cepe ON devices(link_id,cepe) WHERE link_id IS NOT NULL AND cepe<>''"),
+    ]
+    expected_objects = sorted(set(before["objects"]).union(added), key=lambda obj: obj[:2])
+    equal(dict(before, objects=expected_objects), after, "all tables/columns/rows/sequence/FK/indexes")
     app.init_db()
     equal(after, snapshot(target), "idempotent migration")
-    with app.db() as conn:
+    with closing(app.db()) as conn:
         assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         assert not list(conn.execute("PRAGMA foreign_key_check")), "foreign_key_check failed"
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
@@ -77,7 +89,7 @@ def fk_sequence_probe(app, source, work):
     backup(source, target)
     app.DB_PATH = target
     app.init_db()
-    with app.db() as conn:
+    with closing(app.db()) as conn:
         seq = dict(conn.execute("SELECT name,seq FROM sqlite_sequence"))
         for table in ("res_pools", "vpcs", "subnets", "links", "devices", "routes"):
             assert seq.get(table,0) >= conn.execute("SELECT coalesce(max(id),0) FROM " + q(table)).fetchone()[0]
@@ -142,7 +154,7 @@ def transaction_case(app, source, work):
                 assert "INJECTED" in str(error)
             assert holder and holder[0].fired
             equal(before,snapshot(app.DB_PATH),"full DDL/DML rollback at "+phase)
-            with sqlite3.connect(app.DB_PATH) as conn:
+            with closing(sqlite3.connect(app.DB_PATH)) as conn:
                 assert conn.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
                 assert not list(conn.execute("PRAGMA foreign_key_check"))
             evidence[phase]="injected exception; every table/column/row/sequence/object unchanged"
@@ -152,7 +164,7 @@ def transaction_case(app, source, work):
 
 def bad_fk_rollback(app, source, work):
     app.DB_PATH=str(work/"bad-foreign-key.db"); backup(source,app.DB_PATH)
-    with sqlite3.connect(app.DB_PATH) as conn:
+    with closing(sqlite3.connect(app.DB_PATH)) as conn:
         conn.execute("PRAGMA foreign_keys=OFF")
         conn.execute("INSERT INTO subnets(vpc_id,name,cidr) VALUES (?,?,?)",(-1234567,"orphan","10.0.0.0/24"))
         conn.commit()
@@ -186,7 +198,7 @@ def csv_case(app, work):
         equal(before,snapshot(app.DB_PATH),"CSV dry run")
         result = app.import_csv("vpc", text)
         assert result["inserted"] == 1 and not result["errors"], repr(result)
-        with app.db() as conn:
+        with closing(app.db()) as conn:
             row = dict(conn.execute("SELECT * FROM vpcs WHERE name=?",(name,)).fetchone())
         for key in new:
             expected = 1 if key == "transit" else values[key]
@@ -315,7 +327,7 @@ def main():
         os.environ["VPC_IPAM_DB"]=str(work/"unopened.db")
         app=load(args.app,"flat_app"); old=load(args.old_app,"old_app")
         old.DB_PATH=str(work/"synthetic-old.db"); old.init_db(demo=True)
-        with old.db() as conn:
+        with closing(old.db()) as conn:
             conn.execute("INSERT INTO topo_pos(vpc_id,x,y) SELECT id,123.125,-987.875 FROM vpcs")
             conn.execute("CREATE INDEX verify_vpcs_region ON vpcs(region)")
             conn.execute("CREATE TRIGGER verify_vpcs_update AFTER UPDATE OF region ON vpcs BEGIN INSERT OR REPLACE INTO meta(k,v) VALUES ('trigger-fired',new.region); END")

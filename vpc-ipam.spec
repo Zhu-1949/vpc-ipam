@@ -10,21 +10,41 @@
 数据不写进包内：运行时会落到用户数据目录（见 app.py 的 _user_data_dir）。
 """
 import os
+import re
 import sys
+from pathlib import Path
 
 APP = "vpc-ipam"
-ROOT = os.path.abspath(".")
-VERSION = os.environ.get("VPC_IPAM_VERSION", "1.3.0")
+ROOT = os.path.abspath(SPECPATH)
+VERSION_FILE = Path(ROOT, "VERSION")
+VERSION = VERSION_FILE.read_text(encoding="ascii").strip()
+if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:[.](?:0|[1-9][0-9]*)){2}", VERSION):
+    raise ValueError("VERSION must be X.Y.Z")
 IS_MAC = sys.platform == "darwin"
 
 # 前端静态资源必须一起打进去，否则打开是白屏
 datas = [(os.path.join(ROOT, "web", name), "web") for name in ("index.html", "export.js")]
+datas.append((str(VERSION_FILE), "."))
 
 icon = None
+win_version = None
 if IS_MAC:
     icon = os.path.join(ROOT, "build", "icon", "vpc-ipam.icns")
 elif sys.platform == "win32":
+    from PyInstaller.utils.win32 import versioninfo as vi
+
     icon = os.path.join(ROOT, "build", "icon", "vpc-ipam.ico")
+    parts = tuple(map(int, VERSION.split("."))) + (0,)
+    if max(parts) > 65535:
+        raise ValueError("VERSION exceeds Windows version limits")
+    win_version = vi.VSVersionInfo(
+        ffi=vi.FixedFileInfo(filevers=parts, prodvers=parts),
+        kids=[vi.StringFileInfo([vi.StringTable("040904B0", [
+            vi.StringStruct("ProductName", APP),
+            vi.StringStruct("FileVersion", VERSION),
+            vi.StringStruct("ProductVersion", VERSION),
+        ])]), vi.VarFileInfo([vi.VarStruct("Translation", [1033, 1200])])],
+    )
 
 a = Analysis(
     ["app.py"],
@@ -82,6 +102,7 @@ if IS_MAC:
         coll,
         name=APP + ".app",
         icon=icon,
+        version=VERSION,
         bundle_identifier="io.github.vpcipam.app",
         info_plist={
             "CFBundleName": "vpc-ipam",
@@ -103,6 +124,7 @@ else:
         a.datas,
         [],
         name=APP,
+        version=win_version,
         debug=False,
         bootloader_ignore_signals=False,
         strip=False,

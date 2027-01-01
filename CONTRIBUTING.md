@@ -30,15 +30,19 @@ VPC_IPAM_DB=/tmp/vpc-ipam-demo.db python3 app.py --port 8848 --reset
 
 ## 提交前检查
 
-仓库自带两套不依赖第三方 Python 包的回归测试：
+推荐用 Python 3.11 和 Node.js 20 运行下面的回归测试，不需要额外安装测试依赖：
 
 ```bash
 python3 -m py_compile app.py
-python3 scripts/run_regression.py
-node tests/ui-regression.cjs   # 需要 Node.js 18+，只用于校验前端脚本，不需要安装依赖
+python3 -B scripts/run_regression.py
+python3 -B -m unittest discover -s tests -p "test_*.py"
+node --check web/export.js
+node tests/ui-regression.cjs
+node tests/export-regression.cjs
+node --test tests/forms-regression.cjs tests/topology-regression.cjs
 ```
 
-`scripts/run_regression.py` 会在系统临时目录生成合成旧库并验证迁移、导入导出与四格式导出接口；`tests/ui-regression.cjs` 会解析 `web/index.html` 的内联脚本并验证关键前端逻辑。涉及界面或拓扑交互的改动，请再用合成演示库在浏览器里手工确认一次，并在 PR 中说明验证方式。
+迁移回归只使用临时合成旧库。单元测试覆盖写入、路由、地址、导入、导出及发布逻辑。前端用例会加载页面真实脚本，但不能代替浏览器验收。界面或导出变更请再用独立演示库验证，检查图片能否解码、矢量文件能否解析，并在 PR 中说明验证方式和未覆盖的平台。
 
 ## 提交与 Pull Request
 
@@ -50,4 +54,4 @@ node tests/ui-regression.cjs   # 需要 Node.js 18+，只用于校验前端脚�
 
 ## 发布流程（维护者）
 
-打 `vX.Y.Z` 标签会触发 `.github/workflows/build.yml`，自动构建 macOS（arm64 / x64）与 Windows（x64）包、执行打包产物冒烟测试并发布 GitHub Release。普通代码与文档 PR 不会触发发布。
+先更新 `VERSION`、`CHANGELOG.md`、README 与 `RELEASE_NOTES.md`，发布说明首行为 `# vpc-ipam vX.Y.Z`。推送同一版本的正式标签，或在 `main` 上手动执行 `build` 并填写 `release_tag`：构建固定到触发提交，源码测试和三端打包冒烟都通过后才创建 Release。手动留空只构建；已有标签若指向其他提交会中止，已有 Release 不会被替换。普通 PR 不会发布。

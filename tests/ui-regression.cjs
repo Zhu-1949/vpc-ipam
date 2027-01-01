@@ -10,7 +10,8 @@ function section(start,end){
   assert.ok(a>=0 && b>a, start);
   return source.slice(a,b);
 }
-const handler=section("$('saveLayout').onclick=async", '// New resources');
+const handler=section('function layoutStorageKey(', 'function viewKey(')+
+  section("$('saveLayout').onclick=async", '// New resources');
 const storeKey='vpc:1';
 function setup(shared=true){
   const button={}, log=[], writes=[];
@@ -23,12 +24,14 @@ function setup(shared=true){
     positionStore:{[storeKey]:{3:{x:30,y:40}},'vpc:8':{8:{x:8,y:8}}},
     drafts:{[storeKey]:{1:{x:10,y:20},2:{x:20,y:30},3:{x:13,y:14}}},
     autoOnly:new Set([storeKey]),TOPO:{pos:{}},window:{DATA:data},
-    writeLocal:(k,v)=>{writes.push(v);return true;}
+    readLocal:(key,fallback)=>key==='vpc-perspective-layouts'?c.positionStore:fallback,
+    writeLocal:(k,v)=>{writes.push([k,v]);return true;}
   };
   let finish, sent;
   c.postJson=(path,body)=>{assert.equal(path,'/api/topo/save');sent=body.positions;return new Promise(r=>{finish=r;});};
   vm.runInNewContext(handler,c);
-  return {c,button,log,writes,save:()=>button.onclick(),finish:(ok=true)=>finish({ok,body:{}}),sent:()=>JSON.parse(JSON.stringify(sent))};
+  const done=(ok=true,body={ok,saved:2,saved_ids:[1,2],skipped:0,skipped_ids:[]})=>finish({ok,body});
+  return {c,button,log,writes,save:()=>button.onclick(),finish:done,sent:()=>JSON.parse(JSON.stringify(sent))};
 }
 const json=v=>JSON.parse(JSON.stringify(v));
 async function main(){
@@ -59,9 +62,19 @@ async function main(){
     assert.equal(s.button.disabled,false);assert.match(s.log.at(-1),/失败/);
   }
   {
+    const s=setup(), p=s.save();s.finish(true,{});await p;
+    assert.ok(s.c.drafts[storeKey][1]);assert.ok(s.c.drafts[storeKey][2]);
+    assert.deepEqual(json(s.c.window.DATA.pos),{3:{x:300,y:400}});assert.match(s.log.at(-1),/失败/);
+  }
+  {
+    const s=setup(), p=s.save();s.finish(true,{ok:true,saved:1,saved_ids:[1],skipped:1,skipped_ids:[2]});await p;
+    assert.deepEqual(json(s.c.window.DATA.pos),{1:{x:10,y:20},3:{x:300,y:400}});
+    assert.deepEqual(s.c.drafts[storeKey],{2:{x:20,y:30},3:{x:13,y:14}});assert.match(s.log.at(-1),/跳过 1/);
+  }
+  {
     const s=setup(false);await s.save();
-    assert.deepEqual(json(s.writes[0][storeKey]),{1:{x:10,y:20},2:{x:20,y:30},3:{x:30,y:40}});
-    assert.ok(s.writes[0]['vpc:8'][8]);assert.deepEqual(s.c.drafts[storeKey],{3:{x:13,y:14}});
+    assert.deepEqual(json(s.writes),[['vpc-perspective-layouts:vpc:1',{1:{x:10,y:20},2:{x:20,y:30},3:{x:30,y:40}}]]);
+    assert.ok(s.c.positionStore['vpc:8'][8]);assert.deepEqual(s.c.drafts[storeKey],{3:{x:13,y:14}});
     assert.deepEqual(s.c.window.DATA.pos,{3:{x:300,y:400}});
   }
   {
